@@ -6,6 +6,8 @@
 > 1. Take a strictly read-only backup of your dongle & headset NOR flash + calibration/pairing partitions (`NVDM1`/`NVDM2`).
 > 2. Build minimal Thumb-2 binary patches locally from your own installed Swarm II `6.163.1646.0` packages (no proprietary vendor binaries are distributed here).
 > 3. Repack valid Airoha FOTA `.bin` images, flash them safely via Swarm II's own `AirohaHidCoreLib.dll`, verify the patched bytes live on silicon, and roll back to 100% stock firmware at any time.
+> 4. **(New in v1.1.0 — No Firmware Flash Required)** Safely unlock the factory **low-volume `-12 dB` pre-gain & `100:1` `-6 dBFS` brickwall limiter** (`NVKey 0x5008` / `0x5019`, leaving the `0 dB` safety limiter `0x501B` intact) with automatic backup & 1-command stock restore.
+> 5. **(New in v1.1.0)** Fix the **Swarm II real-time battery/status freeze bug** (`STEALTH_700.dll`, 2 surgical NOP sites totaling 13 bytes) so Swarm II actually polls and updates battery % live every ~15–20 seconds without closing and reopening the app.
 
 ---
 
@@ -31,8 +33,10 @@
 6. [Step-by-Step Guide: Backup, Patch, Flash & Verify](#6-step-by-step-guide-backup-patch-flash--verify)
 7. [Rolling Back to 100% Official Stock](#7-rolling-back-to-100-official-stock)
 8. [Zero-Flash Alternative (Host Watchdog)](#8-zero-flash-alternative-host-watchdog)
-9. [Honest Scope & Known Limitations](#9-honest-scope--known-limitations)
-10. [Appendix: Verified SHA-256s & Flash Memory Maps](#10-appendix-verified-sha-256s--flash-memory-maps)
+9. [Bonus Fix: Low-Volume / `-6 dBFS` Brickwall Limiter (`tune_volume_limiter.py`)](#9-bonus-fix-low-volume---6-dbfs-brickwall-limiter-tune_volume_limiterpy)
+10. [Bonus Fix: Swarm II Real-Time Battery Polling (`patch_swarm_battery_poll.py`)](#10-bonus-fix-swarm-ii-real-time-battery-polling-patch_swarm_battery_pollpy)
+11. [Honest Scope, Older/Newer Firmware Versions & Known Limitations](#11-honest-scope-oldernewer-firmware-versions--known-limitations)
+12. [Appendix: Verified SHA-256s & Flash Memory Maps](#12-appendix-verified-sha-256s--flash-memory-maps)
 
 ---
 
@@ -377,7 +381,76 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 
 ---
 
-## 9. Honest Scope, Older/Newer Firmware Versions & Known Limitations
+## 9. Bonus Fix: Low-Volume / `-6 dBFS` Brickwall Limiter (`tune_volume_limiter.py`)
+
+Many Stealth 700 Gen 3 users report that the headset sounds noticeably quieter or more dynamics-squashed than expected even at 100% Windows + wheel volume. Inspecting `rx_master`'s DSP NVKeys (`NVDM2`) reveals **two** stacked factory attenuators on Game/PC playback:
+
+- **`NVKey 0x5008` (`NVID_TB_PB_BT_GAME_INPUTLVLCTRL`, 14 bytes):** Factory pre-gain is **`-12.0 dB`** (cutting linear signal amplitude to 25% before EQ/compressor—the same `-12 dB` pre-gain cut documented for Stealth Pro II in [lykosapps/Neap](https://github.com/lykosapps/Neap)).
+- **`NVKey 0x5019` (`NVID_TB_PB_BT_GAME_COMPRESSOR`, 38 bytes):** Factory compressor is a **`100:1` brickwall limiter at `-16.0 dB` threshold with `+10.0 dB` makeup**, hard-capping full-scale playback peaks at **`-5.96 dBFS`** (50% linear peak amplitude) and crushing dynamic range on loud audio.
+- **`NVKey 0x501B` (`NVID_TB_PB_HEADPHONE_COMPRESSOR`, 38 bytes):** Factory **`0.0 dB` (`10:1`, `0 dB` makeup) output safety limiter** sits behind them to protect the headphone drivers. **`tune_volume_limiter.py` never modifies `0x501B`.**
+
+`analysis/firmware-patches/tune_volume_limiter.py` updates `0x5008` and `0x5019` directly in `rx_master` NVDM via standard Airoha `RACE 0x0A00` / `0x0A01` over HID Report 6 (`Data[1]=0x80`)—**no firmware flash required**, persists across reboots, backs up your exact live NVKeys to `evidence/` before writing, verifies byte-for-byte readback from silicon, and hard-clamps peak output to `<= +0.5 dBFS`.
+
+| Preset | `0x5008` Pre-Gain | `0x5019` Limiter (Thresh / Ratio / Makeup) | 0 dBFS Peak | Change vs Stock |
+| --- | :---: | :---: | :---: | --- |
+| `stock` | `-12.0 dB` | `-16.0 dB / 100:1 / +10.0 dB` | `-5.96 dBFS` | Factory baseline |
+| `balanced` *(Recommended)* | `-6.0 dB` | `-6.0 dB / 10:1 / +6.0 dB` | **`0.0 dBFS`** | **+5.96 dB peaks, +2.0 dB avg**, 6 dB EQ headroom, zero brickwall crush |
+| `loud` | `-3.0 dB` | `-4.0 dB / 10:1 / +3.5 dB` | **`-0.4 dBFS`** | **+5.56 dB peaks, +2.5 dB avg**, gentle `10:1` limiting on hot EQ boosts |
+| `max-clean` | `0.0 dB` | `-0.5 dB / 10:1 / 0.0 dB` | **`-0.45 dBFS`** | **+5.51 dB peaks, +2.0 dB avg**, pure unity bypass |
+
+**Usage (Swarm II closed, headset powered ON and connected to the USB transmitter):**
+
+```powershell
+# 1. Read-only live inspection (writes zero bytes)
+python -B analysis\firmware-patches\tune_volume_limiter.py --status
+
+# 2. Apply the recommended balanced preset (backs up live bytes first, verifies readback)
+python -B analysis\firmware-patches\tune_volume_limiter.py --preset balanced --apply --confirm-write
+
+# 3. Restore exact factory stock at any time
+python -B analysis\firmware-patches\tune_volume_limiter.py --restore-stock --confirm-write
+```
+
+> **Important:** After applying (or restoring), **turn Windows volume down slightly first**, then **power-cycle the headset** (turn OFF and back ON) so DSP0 reloads the updated NVKeys cleanly.
+
+---
+
+## 10. Bonus Fix: Swarm II Real-Time Battery Polling (`patch_swarm_battery_poll.py`)
+
+In stock Turtle Beach Swarm II, the Stealth 700 Gen 3 **Battery Status %** stays frozen at whatever value Swarm II read when it launched—it never updates in real time until you close and reopen Swarm II.
+
+Disassembling `STEALTH_700.dll` (`C:\Program Files\Turtle Beach Swarm II\Data\Devices\STEALTH_700\STEALTH_700.dll`) and cross-checking live Swarm II logs uncovered **two stacked bugs** in Swarm II's own built-in 15-second poller (`timer 0xFF01` → `sub_180182de0` → `sub_1801880e0(this, "GSI")`):
+
+1. **Bug #1 — Bluetooth RSSI Starvation (`VA 0x180187FA7`, file offset `0x1873A7`, 7 bytes):**
+   Every 10 seconds while Bluetooth is active, the headset sends `{"UP":"BT","KVP":{"320":"-50"}}`. `parse_coapResource` executes `xchg dword ptr [rsi+1C8h], r15d` (`44 87 BE C8 01 00 00`), resetting `m_poll_count` to `0` before the 3-second timer can ever reach `count > 3` (15 seconds). Result: `m_poll_count` loops `0 → 1 → 2 → 3 → 0` forever.
+2. **Bug #2 — Polled `OR:GSI` Response Discarded (`VA 0x180188396`, file offset `0x187796`, 6 bytes):**
+   `sub_1801880e0` only has two callers in the entire DLL: init (`"Inf"`) and the 15-second poller (`"GSI"`). After fetching the fresh `{"OR":"GSI","KVP":{"240":"<battery%>",...}}` JSON from the headset, it checks `if (resource == "Inf")` (`je 0x18018844C`, `0F 84 B0 00 00 00`) and jumps right past `parse_coapResource` for `"GSI"`, throwing away the fresh battery percentage it just fetched!
+
+`analysis/firmware-patches/patch_swarm_battery_poll.py` NOPs both exact sites (**13 bytes total**), saves a permanent untouched `STEALTH_700.dll.stock.bak` before touching anything, verifies exact byte context (refusing unrecognized DLL builds), and supports 1-command restoration to exact stock SHA-256.
+
+**Usage (Swarm II closed; run in an Administrator PowerShell if `Program Files` requires elevation):**
+
+```powershell
+# 1. Read-only status check (STOCK / PARTIAL / PATCHED / UNKNOWN)
+python -B analysis\firmware-patches\patch_swarm_battery_poll.py --status
+
+# 2. Apply both sites (creates STEALTH_700.dll.stock.bak automatically)
+python -B analysis\firmware-patches\patch_swarm_battery_poll.py --apply --confirm-write
+
+# 3. Restore exact original stock STEALTH_700.dll at any time
+python -B analysis\firmware-patches\patch_swarm_battery_poll.py --restore-stock --confirm-write
+```
+
+**Live verification:** After reopening Swarm II, `%APPDATA%\Turtle Beach\Swarm II\Log\STEALTH_700\*.txt` logs fresh `parse_coapResource data::{"OR":"GSI","KVP":{...,"240":"..."}}` polls every **~15–20 seconds** even while Bluetooth RSSI heartbeats continue arriving every 10 seconds. *(Note: Future Swarm II app updates will overwrite `STEALTH_700.dll`; simply re-run `--status` after a Swarm II update. Also note that the headset's own internal battery gauge averages VBAT on a 60-second timer and reads `100%` while USB-C charging voltage is applied until a couple minutes after unplugging.)*
+
+Offline verification test suite for both new tools:
+```powershell
+python -B analysis\firmware-patches\test_volume_and_swarm_fixes.py
+```
+
+---
+
+## 11. Honest Scope, Older/Newer Firmware Versions & Known Limitations
 
 - **Older or newer firmware versions (`check_firmware_compat.py`):**
   - Right now, **only firmware `6.163.1646.0` is live-verified and allowed for flashing** (we never auto-patch untested firmware versions because a shifted register or stack layout could brick a device).
@@ -395,7 +468,7 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 
 ---
 
-## 10. Appendix: Verified SHA-256s & Flash Memory Maps
+## 12. Appendix: Verified SHA-256s & Flash Memory Maps
 
 ### Pinned Input & Output SHA-256 Digests (`6.163.1646.0`)
 
@@ -411,6 +484,8 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 | Patched TX FOTA (`VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin`) | 1,153,013 B | `5868a83d7c26646c345a9ecb1d78497406e066e0f4d279a400b7fe93ce3e224d` |
 | Patched RX_m FOTA (`VTB_2264_THUNDERBIRD_RX_m_fota_patched_v6_163_1646.bin`) | 1,643,234 B | `8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108` |
 | Swarm II `AirohaHidCoreLib.dll` | 1,990,656 B | `c6527d4e5c4632ed104c1a7f9e7d9ecfa2b57b2a31636409cafa93e20ddd751d` |
+| Stock Swarm II `STEALTH_700.dll` | 12,530,640 B | `44ad017f98704f1e622fc02b1926489aa48e647106ca2e2937c89b42f9fa53cf` |
+| Patched Swarm II `STEALTH_700.dll` (13-byte battery poll fix) | 12,530,640 B | `141e01b2ddb480b8de592a6c788a735eb8f31b17769dc20fc6b38e8c6b7b75b3` |
 
 ### Verified Retail NOR Flash Partition Layouts
 
@@ -436,4 +511,5 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 
 ### Credits & References
 - Airoha FOTA package format references: [ramikg/airoha-firmware-parser](https://github.com/ramikg/airoha-firmware-parser), [auracast-research/airoha-fota-mod](https://github.com/auracast-research/airoha-fota-mod)
+- DSP pre-gain attenuation reference (`NVKey 0x5008`): [lykosapps/Neap](https://github.com/lykosapps/Neap)
 - Original community thread documenting the Stealth 700 Gen 3 silent-audio bug: [r/TurtleBeach discussion](https://www.reddit.com/r/TurtleBeach/comments/1mxbne6/the_stealth_700_gen_3_is_both_the_best_headset/)
