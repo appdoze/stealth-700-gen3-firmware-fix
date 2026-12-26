@@ -32,7 +32,7 @@
 7. [Rolling Back to 100% Official Stock](#7-rolling-back-to-100-official-stock)
 8. [Zero-Flash Alternative (Host Watchdog)](#8-zero-flash-alternative-host-watchdog)
 9. [Honest Scope & Known Limitations](#9-honest-scope--known-limitations)
-10. [Appendix: Verified SHA-256s, Flash Maps & Repo Publishing Checklist](#10-appendix-verified-sha-256s-flash-maps--repo-publishing-checklist)
+10. [Appendix: Verified SHA-256s & Flash Memory Maps](#10-appendix-verified-sha-256s--flash-memory-maps)
 
 ---
 
@@ -387,7 +387,7 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 
 ---
 
-## 10. Appendix: Verified SHA-256s, Flash Maps & Repo Publishing Checklist
+## 10. Appendix: Verified SHA-256s & Flash Memory Maps
 
 ### Pinned Input & Output SHA-256 Digests (`6.163.1646.0`)
 
@@ -423,46 +423,6 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 - `0x0845F000` (`0x42000`): ROFS (voice prompts & PEQ)
 - `0x084A1000` (`0x355000`): FOTA staging (last 4 KiB = upgrade flag/state)
 - `0x087F6000` (`0x0A000`): `NVDM1` (factory & pairing)
-
-### Publishing Checklist (Recommended `.gitignore` Before Pushing to GitHub)
-
-If you publish this project to GitHub, **keep proprietary firmware, decompiled vendor DLLs, IDA databases, third-party tools, and personal device dumps out of git**:
-
-```gitignore
-# Proprietary firmware packages, extracted sections & repacked images
-firmware-reference/
-analysis/sections/
-analysis/unpacked/
-analysis/firmware-patches/out/*.bin
-
-# Decompiled proprietary vendor libraries & IDA databases
-analysis/Turtlebeach.Mosit/
-analysis/*.i64
-analysis/**/*.i64
-analysis/hardware/
-
-# Personal captures, logs, calibration/NVDM flash backups & local tools
-evidence/
-tools/
-active-dropout-watch.json
-capture-target.json
-audio-enhancements-backup.json
-analysis/current-capture-route.json
-analysis/current-usb-port.json
-__pycache__/
-*.pyc
-```
-
-**Safe & clean to commit to GitHub:**
-- `GITHUB-README.md` (rename to `README.md` in your repo)
-- `inspect-firmware.py`, `unpack-firmware.py`
-- `stealth_diagnostic_protocol.py`, `stealth_recovery.py`, `stealth_eq_nudge.py`, `headset_state.py`
-- `Backup flash.cmd`, `Backup-Device-Flash.ps1`, `Backup-Device-Flash.py`, `Read-Bootloader-Flash.py`
-- `Inspect headset master.cmd`, `Inspect-Headset-Master.ps1`, `Read-Headset-Master-State.py`, `Read-Headset-State.py`
-- `Start-Audio-Watchdog.ps1`, `Fix headset audio.cmd`, `Restart headset stream.cmd`, `analysis/StealthAudioWatchdog.cs`, `analysis/resolve-capture-address.py`
-- `analysis/firmware-patches/build_patches.py`, `repack_fota.py`, `dryrun_airoha_dll.py`, `flash_fota.py`, `verify_live_patch.py`, `test_patches_unicorn.py`, `test_bootloader_fota_unicorn.py`, `test_flash_and_rollback.py`
-- `analysis/firmware-patches/out/*.json` (manifests & verification logs — no `.bin` files)
-- `analysis/reconnect-check/FINDINGS.md`, `EXTENDED-FINDINGS.md`, `SUPPORT-DRAFT.md`, `analysis/eq-reconnect/FINDINGS.md`, `analysis/LINK-REBUILD-FINDINGS.md`
 
 ---
 
