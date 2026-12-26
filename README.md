@@ -377,8 +377,16 @@ If you prefer **not** to flash custom firmware onto your headset or dongle, this
 
 ---
 
-## 9. Honest Scope & Known Limitations
+## 9. Honest Scope, Older/Newer Firmware Versions & Known Limitations
 
+- **Older or newer firmware versions (`check_firmware_compat.py`):**
+  - Right now, **only firmware `6.163.1646.0` is live-verified and allowed for flashing** (we never auto-patch untested firmware versions because a shifted register or stack layout could brick a device).
+  - If you are on an **older firmware** (e.g., `6.148.x`), the fastest & safest route is to update to official `6.163.1646.0` in Swarm II first, then apply these verified patches.
+  - To check whether any other firmware version (older or a future Swarm II release) is affected by the same Mode A / Mode B bugs, run the read-only signature scanner:
+    ```powershell
+    python -B analysis\firmware-patches\check_firmware_compat.py
+    ```
+    It unpacks your local Swarm II packages read-only, checks whether the exact Mode B / Mode A Thumb-2 bug patterns are present, and outputs a clean **zero-proprietary-bytes JSON report** (addresses, hashes, and cave headroom only) that you can paste into a GitHub Issue so verified, Unicorn-tested support can be added for that version.
 - **RF link drops themselves are physical:** Walking out of 2.4 GHz range or heavy RF interference will still cause a brief stutter/reconnect; these patches ensure audio **resumes cleanly** instead of wedging permanently silent.
 - **Unpatched secondary leads:**
   - If an EQ-recovered dropout ever still occurs after both patches, run `Inspect headset master.cmd` as Administrator while audio is silent (before touching EQ) to check whether a DSP0 gain/PEQ biquad state latch is involved.
