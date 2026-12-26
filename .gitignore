@@ -1,0 +1,55 @@
+# ==============================================================================
+# Turtle Beach Stealth 700PC Gen 3 Firmware Fix — Strict Privacy & IP .gitignore
+# ==============================================================================
+# Keeps proprietary vendor firmware (.bin), decompiled vendor libraries, IDA/Ghidra
+# databases, local tools, and personal USB/flash/NVDM backups OUT of Git history.
+
+# --- 1. Proprietary vendor firmware, extracted binaries & repacked images ---
+firmware-reference/
+firmware-inventory.json
+*.bin
+*.i64
+*.idb
+*.dll
+*.exe
+*.zip
+*.pcap
+*.pcapng
+*.etl
+
+# --- 2. Personal captures, logs, calibration/pairing dumps & host state ---
+evidence/
+tools/
+disabled-startup/
+active-dropout-watch.json
+capture-target.json
+audio-enhancements-backup.json
+AGENT-HANDOFF.md
+INVESTIGATION.md
+GITHUB-README.md
+
+# --- 3. Python / OS scratch files ---
+__pycache__/
+*.py[cod]
+*.log
+
+# --- 4. Allowlist-only for analysis/ (excludes IDA exports, Mosit C#, logs, bins) ---
+analysis/*
+!analysis/StealthAudioWatchdog.cs
+!analysis/resolve-capture-address.py
+!analysis/LINK-REBUILD-FINDINGS.md
+!analysis/FIRMWARE-FAULT-REPRODUCTION.md
+!analysis/reconnect-check/
+analysis/reconnect-check/*
+!analysis/reconnect-check/FINDINGS.md
+!analysis/reconnect-check/EXTENDED-FINDINGS.md
+!analysis/reconnect-check/SUPPORT-DRAFT.md
+!analysis/reconnect-check/offline_check.py
+!analysis/reconnect-check/extended_check.py
+!analysis/eq-reconnect/
+analysis/eq-reconnect/*
+!analysis/eq-reconnect/FINDINGS.md
+!analysis/eq-reconnect/replay_eq.py
+!analysis/firmware-patches/
+analysis/firmware-patches/*
+!analysis/firmware-patches/*.py
