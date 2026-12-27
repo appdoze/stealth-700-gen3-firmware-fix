@@ -7,7 +7,9 @@
 > 2. Build minimal Thumb-2 binary patches locally from your own installed Swarm II `6.163.1646.0` packages (no proprietary vendor binaries are distributed here).
 > 3. Repack valid Airoha FOTA `.bin` images, flash them safely via Swarm II's own `AirohaHidCoreLib.dll`, verify the patched bytes live on silicon, and roll back to 100% stock firmware at any time.
 > 4. **(New in v1.1.0 — No Firmware Flash Required)** Safely unlock the factory **low-volume `-12 dB` pre-gain & `100:1` `-6 dBFS` brickwall limiter** (`NVKey 0x5008` / `0x5019`, leaving the `0 dB` safety limiter `0x501B` intact) with automatic backup & 1-command stock restore.
-> 5. **(New in v1.1.0)** Fix the **Swarm II real-time battery/status freeze bug** (`STEALTH_700.dll`, 2 surgical NOP sites totaling 13 bytes) so Swarm II actually polls and updates battery % live every ~15–20 seconds without closing and reopening the app.
+> 5. **(Updated in v1.2.0)** Fix **both halves** of the **stuck battery % bug**:
+>    - **PC side (`patch_swarm_battery_poll.py`):** Patches `STEALTH_700.dll` (now supporting both **Swarm II `1.0.0.67`** and pre-`1.0.0.67` builds) so Swarm II polls and updates battery % every ~15 seconds.
+>    - **Headset `rx_slave` firmware (`build_rx_slave_battery_patch.py` + `rx-battery-patched` / `rx-all-patched`):** Fixes the underlying `rx_slave` CoAP server bug where `"240"` (`BatteryLevel`) froze at its boot-time value (e.g. `100%` after unplugging) forever. Re-arms `event 0x17` every 15 seconds so Swarm II shows live unplugged drain accurately (`84% → 82%` verified live).
 
 ---
 
@@ -415,18 +417,23 @@ python -B analysis\firmware-patches\tune_volume_limiter.py --restore-stock --con
 
 ---
 
-## 10. Bonus Fix: Swarm II Real-Time Battery Polling (`patch_swarm_battery_poll.py`)
+## 10. Bonus Fix: Real-Time Battery % (Swarm II `1.0.0.67` + `rx_slave` Firmware)
 
-In stock Turtle Beach Swarm II, the Stealth 700 Gen 3 **Battery Status %** stays frozen at whatever value Swarm II read when it launched—it never updates in real time until you close and reopen Swarm II.
+In stock Turtle Beach Swarm II + `6.163.1646.0` firmware, the Stealth 700 Gen 3 **Battery Status %** gets stuck for **two separate reasons** — one in Swarm II on Windows, and one inside the headset's `rx_slave` chip:
 
-Disassembling `STEALTH_700.dll` (`C:\Program Files\Turtle Beach Swarm II\Data\Devices\STEALTH_700\STEALTH_700.dll`) and cross-checking live Swarm II logs uncovered **two stacked bugs** in Swarm II's own built-in 15-second poller (`timer 0xFF01` → `sub_180182de0` → `sub_1801880e0(this, "GSI")`):
+### Part A — Swarm II PC App (`patch_swarm_battery_poll.py`)
+Disassembling `STEALTH_700.dll` (`C:\Program Files\Turtle Beach Swarm II\Data\Devices\STEALTH_700\STEALTH_700.dll`) uncovered **two stacked bugs** in Swarm II's built-in 15-second poller (still present in **Swarm II `1.0.0.67`** as well as earlier builds):
 
-1. **Bug #1 — Bluetooth RSSI Starvation (`VA 0x180187FA7`, file offset `0x1873A7`, 7 bytes):**
-   Every 10 seconds while Bluetooth is active, the headset sends `{"UP":"BT","KVP":{"320":"-50"}}`. `parse_coapResource` executes `xchg dword ptr [rsi+1C8h], r15d` (`44 87 BE C8 01 00 00`), resetting `m_poll_count` to `0` before the 3-second timer can ever reach `count > 3` (15 seconds). Result: `m_poll_count` loops `0 → 1 → 2 → 3 → 0` forever.
-2. **Bug #2 — Polled `OR:GSI` Response Discarded (`VA 0x180188396`, file offset `0x187796`, 6 bytes):**
-   `sub_1801880e0` only has two callers in the entire DLL: init (`"Inf"`) and the 15-second poller (`"GSI"`). After fetching the fresh `{"OR":"GSI","KVP":{"240":"<battery%>",...}}` JSON from the headset, it checks `if (resource == "Inf")` (`je 0x18018844C`, `0F 84 B0 00 00 00`) and jumps right past `parse_coapResource` for `"GSI"`, throwing away the fresh battery percentage it just fetched!
+1. **Bug #1 — Bluetooth RSSI Starvation (7 bytes):**
+   - Pre-`1.0.0.67`: `VA 0x180187FA7` (`xchg [rsi+1C8h], r15d`)
+   - **`1.0.0.67`**: `VA 0x18018EB67` (`xchg [rsi+1D0h], r15d`)
+   Every 10 seconds while Bluetooth is active, `{"UP":"BT","KVP":{"320":"-50"}}` resets `m_poll_count` to `0` before the 3-second timer can reach `count > 3` (15 s).
+2. **Bug #2 — Polled `OR:GSI` Response Discarded (6 bytes):**
+   - Pre-`1.0.0.67`: `VA 0x180188396` (`je +0xB0`)
+   - **`1.0.0.67`**: `VA 0x18018EF96` (`je +0xB0`)
+   After fetching fresh `{"OR":"GSI","KVP":{"240":"<battery%>",...}}`, Swarm II skips `parse_coapResource` unless the resource name is `"Inf"`, discarding the fresh `"GSI"` battery reading!
 
-`analysis/firmware-patches/patch_swarm_battery_poll.py` NOPs both exact sites (**13 bytes total**), saves a permanent untouched `STEALTH_700.dll.stock.bak` before touching anything, verifies exact byte context (refusing unrecognized DLL builds), and supports 1-command restoration to exact stock SHA-256.
+`analysis/firmware-patches/patch_swarm_battery_poll.py` automatically detects your `STEALTH_700.dll` build (`swarm_ii_1_0_0_67` or `swarm_ii_pre_1_0_0_67`), NOPs both exact sites (**13 bytes total**), saves a versioned untouched `.stock.bak` backup, and supports 1-command restoration to exact stock SHA-256.
 
 **Usage (Swarm II closed; run in an Administrator PowerShell if `Program Files` requires elevation):**
 
@@ -434,16 +441,37 @@ Disassembling `STEALTH_700.dll` (`C:\Program Files\Turtle Beach Swarm II\Data\De
 # 1. Read-only status check (STOCK / PARTIAL / PATCHED / UNKNOWN)
 python -B analysis\firmware-patches\patch_swarm_battery_poll.py --status
 
-# 2. Apply both sites (creates STEALTH_700.dll.stock.bak automatically)
+# 2. Apply both sites (creates versioned .stock.bak automatically)
 python -B analysis\firmware-patches\patch_swarm_battery_poll.py --apply --confirm-write
 
 # 3. Restore exact original stock STEALTH_700.dll at any time
 python -B analysis\firmware-patches\patch_swarm_battery_poll.py --restore-stock --confirm-write
 ```
 
-**Live verification:** After reopening Swarm II, `%APPDATA%\Turtle Beach\Swarm II\Log\STEALTH_700\*.txt` logs fresh `parse_coapResource data::{"OR":"GSI","KVP":{...,"240":"..."}}` polls every **~15–20 seconds** even while Bluetooth RSSI heartbeats continue arriving every 10 seconds. *(Note: Future Swarm II app updates will overwrite `STEALTH_700.dll`; simply re-run `--status` after a Swarm II update. Also note that the headset's own internal battery gauge averages VBAT on a 60-second timer and reads `100%` while USB-C charging voltage is applied until a couple minutes after unplugging.)*
+### Part B — Headset `rx_slave` Firmware (`build_rx_slave_battery_patch.py`)
+Even with Swarm II polling `OR:GSI` every 15 seconds, live RAM + `rx_slave_cm4.bin` disassembly (`base 0x080A1000`) revealed why Battery Status still stayed frozen at `100%` after unplugging:
+- `rx_slave` runs the CoAP server answering `OR:GSI`. Its helper `0x0811B8A0(0x24)` reads live battery % from `rx_slave`'s `Linear_task` (`battery_management_get_battery_property(7)`), and `coap_server_task`'s 30 ms loop automatically updates `OR:GSI` + pushes `UP:GSI` whenever the value changes.
+- However, `0x0811B8A0(0x24)` is only invoked once via one-shot `event 0x17` at boot (`0x0810B31E`, and skipped if `CHG_IN == 1` or `NVKey 0xFFFF == 1`) and **never re-armed**.
 
-Offline verification test suite for both new tools:
+`analysis/firmware-patches/build_rx_slave_battery_patch.py` builds & repacks `VTB_2264_THUNDERBIRD_RX_s_fota_battery_patched_v6_163_1646.bin` with a minimal 3-site hook + 42-byte cave at `0x081F5100` (inside 4,004 B of trailing `0xFF` padding) that starts a single `event 0x17` timer unconditionally 5 s after boot and re-arms it every **15 seconds forever** to refresh `BatteryLevel` (`0x24`).
+
+```powershell
+# 1. Build, Capstone-verify, repack, and DLL-parity-check the rx_slave battery patch
+python -B analysis\firmware-patches\build_rx_slave_battery_patch.py
+
+# 2. Flash BOTH Mode A (rx_master) + live battery refresh (rx_slave) in one dual-chip FOTA (Swarm II closed):
+python -B analysis\firmware-patches\flash_fota.py --profile rx-all-patched --flash --confirm-flash rx-all-patched --timeout 1200
+
+#    Or flash live battery refresh ONLY (stock rx_master + patched rx_slave):
+python -B analysis\firmware-patches\flash_fota.py --profile rx-battery-patched --flash --confirm-flash rx-battery-patched --timeout 1200
+
+# 3. Roll back both rx_master and rx_slave to 100% stock at any time:
+python -B analysis\firmware-patches\flash_fota.py --profile rx-stock --flash --confirm-flash rx-stock --timeout 1200
+```
+
+**Live verification:** With both Part A (Swarm II `1.0.0.67`) and Part B (`rx-all-patched`) active on hardware, `rx_slave`'s CoAP `BatteryLevel` immediately tracked live unplugged discharge (`84%` → `82%` over ~1.5 h unplugged) and updated live inside Swarm II without closing or reopening the app.
+
+Offline verification test suite:
 ```powershell
 python -B analysis\firmware-patches\test_volume_and_swarm_fixes.py
 ```

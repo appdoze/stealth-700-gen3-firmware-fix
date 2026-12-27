@@ -12,6 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PATCH_OUT = Path(__file__).resolve().parent / 'out'
 EXPECTED_DLL_SHA = 'c6527d4e5c4632ed104c1a7f9e7d9ecfa2b57b2a31636409cafa93e20ddd751d'
+EXPECTED_DLL_SHAS = frozenset({
+    EXPECTED_DLL_SHA,
+    '7c69d61859f639dde55a4c0e480bce5b7cadb41ce0a31addf030868031488365',  # Swarm II 1.0.0.67
+})
 TYPE_NAMES = {-1: 'UNKNOWN', 0: 'HEADSET', 1: 'EARBUDS', 2: 'DONGLE'}
 
 

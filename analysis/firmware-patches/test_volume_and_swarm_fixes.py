@@ -135,19 +135,21 @@ def test_swarm_battery_patch_offline() -> dict:
         patched_bytes = tmp_dll.read_bytes()
         patched_info = psb.inspect_dll_bytes(patched_bytes)
         assert patched_info['state'] == 'PATCHED'
-        assert psb.backup_path_for(tmp_dll).is_file()
-        assert hashlib.sha256(psb.backup_path_for(tmp_dll).read_bytes()).hexdigest() == stock_sha
+        bak_file = psb.backup_path_for(tmp_dll, patched_info['build_id'])
+        assert bak_file.is_file()
+        assert hashlib.sha256(bak_file.read_bytes()).hexdigest() == stock_sha
 
-        # Verify exact 13-byte diff across both sites (7 B @ 0x1873A7 + 6 B @ 0x187796)
-        stock_orig = psb.backup_path_for(tmp_dll).read_bytes()
+        # Verify exact 13-byte diff across both sites (7 B + 6 B)
+        stock_orig = bak_file.read_bytes()
         diffs = [(i, a, b) for i, (a, b) in enumerate(zip(stock_orig, patched_bytes)) if a != b]
         assert len(diffs) == 13
         s1_off = patched_info['sites']['bt_starvation_nop']['file_offset_int']
         s2_off = patched_info['sites']['gsi_parse_enable']['file_offset_int']
-        assert stock_orig[s1_off : s1_off + 7] == psb.S1_STOCK
-        assert patched_bytes[s1_off : s1_off + 7] == psb.S1_PATCHED
-        assert stock_orig[s2_off : s2_off + 6] == psb.S2_STOCK
-        assert patched_bytes[s2_off : s2_off + 6] == psb.S2_PATCHED
+        prof_sites = {s[0]: s for s in patched_info['_profile']['sites']}
+        assert stock_orig[s1_off : s1_off + 7] == prof_sites['bt_starvation_nop'][2]
+        assert patched_bytes[s1_off : s1_off + 7] == prof_sites['bt_starvation_nop'][3]
+        assert stock_orig[s2_off : s2_off + 6] == prof_sites['gsi_parse_enable'][2]
+        assert patched_bytes[s2_off : s2_off + 6] == prof_sites['gsi_parse_enable'][3]
 
         # Restore stock on temp copy and verify exact SHA-256 identity
         assert psb.main(['--dll', str(tmp_dll), '--restore-stock', '--confirm-write', '--skip-process-check', '--no-receipt']) == 0

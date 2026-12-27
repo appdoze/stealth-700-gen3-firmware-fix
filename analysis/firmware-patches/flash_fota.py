@@ -42,7 +42,7 @@ if str(ROOT) not in sys.path:
 if str(PATCH_DIR) not in sys.path:
     sys.path.insert(0, str(PATCH_DIR))
 
-from dryrun_airoha_dll import EXPECTED_DLL_SHA, FotaPackageInformation, TYPE_NAMES, find_dll
+from dryrun_airoha_dll import EXPECTED_DLL_SHA, EXPECTED_DLL_SHAS, FotaPackageInformation, TYPE_NAMES, find_dll
 from repack_fota import parse_original_fota
 
 # --- Exact pinned constants verified from stock firmware-reference & offline repacks ---
@@ -133,6 +133,30 @@ PROFILES = {
         'partner_sha256': '1e69a5b721edd60e37857d520068875e26621f8fe40afca45bb4e44c5666c67a',
         'fota_partition_size': 0x355000,
         'description': 'Patched RX-master CM4 (fixes Mode A missing 0xFE0A at 0x08165F3C) + stock RX-slave',
+    },
+    'rx-battery-patched': {
+        'target_chip': 'rx_master',
+        'kind': 'patched',
+        'target_dev_type': TARGET_REMOTE_DUAL,
+        'expected_pkg_type': 'HEADSET',
+        'agent_path': ROOT / 'firmware-reference/10F5_2264/61631646/VTB_2264_THUNDERBIRD_RX_m_fota_package_v6_163_1646.bin',
+        'agent_sha256': '85647a16c43dea6b2bf4542d1a7fe36fc38b5d412a7448c2ccc4343e2dfd5301',
+        'partner_path': PATCH_OUT / 'VTB_2264_THUNDERBIRD_RX_s_fota_battery_patched_v6_163_1646.bin',
+        'partner_sha256': 'e54eb392da6455762f937255787ff4ba8eba848fb5c99b0d7bc8460ff343c199',
+        'fota_partition_size': 0x355000,
+        'description': 'Stock RX-master + patched RX-slave (15s periodic live BatteryLevel CoAP refresh)',
+    },
+    'rx-all-patched': {
+        'target_chip': 'rx_master',
+        'kind': 'patched',
+        'target_dev_type': TARGET_REMOTE_DUAL,
+        'expected_pkg_type': 'HEADSET',
+        'agent_path': PATCH_OUT / 'VTB_2264_THUNDERBIRD_RX_m_fota_patched_v6_163_1646.bin',
+        'agent_sha256': '8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108',
+        'partner_path': PATCH_OUT / 'VTB_2264_THUNDERBIRD_RX_s_fota_battery_patched_v6_163_1646.bin',
+        'partner_sha256': 'e54eb392da6455762f937255787ff4ba8eba848fb5c99b0d7bc8460ff343c199',
+        'fota_partition_size': 0x355000,
+        'description': 'Patched RX-master (Mode A 0xFE0A fix) + patched RX-slave (15s live BatteryLevel refresh)',
     },
     'rx-stock': {
         'target_chip': 'rx_master',
@@ -267,8 +291,8 @@ def load_airoha_dll():
     """Load installed AirohaHidCoreLib.dll after pinning exact SHA-256."""
     dll_path = find_dll()
     dll_sha = sha256_file(dll_path)
-    if dll_sha != EXPECTED_DLL_SHA:
-        raise RuntimeError(f'AirohaHidCoreLib.dll SHA-256 mismatch: {dll_sha} != {EXPECTED_DLL_SHA}')
+    if dll_sha not in EXPECTED_DLL_SHAS:
+        raise RuntimeError(f'AirohaHidCoreLib.dll SHA-256 mismatch: {dll_sha} not in {sorted(EXPECTED_DLL_SHAS)}')
     os.add_dll_directory(str(dll_path.parent))
     lib = C.CDLL(str(dll_path))
 
@@ -326,7 +350,8 @@ def verify_profile_packages(profile_name: str, lib=None) -> dict:
     if lib is None:
         lib, dll_path, dll_sha = load_airoha_dll()
     else:
-        dll_path, dll_sha = find_dll(), EXPECTED_DLL_SHA
+        dll_path = find_dll()
+        dll_sha = sha256_file(dll_path)
 
     def check_one(path: Path, expected_sha: str, expected_type: str, max_part_size: int | None):
         if not path.is_file():

@@ -46,34 +46,66 @@ from flash_fota import find_conflicting_processes
 
 DEFAULT_DLL_PATH = Path(r'C:\Program Files\Turtle Beach Swarm II\Data\Devices\STEALTH_700\STEALTH_700.dll')
 
-# Site 1 (Bug #1): VA 0x180187FA7, file offset 0x1873A7
-#   84 C0                   test al, al
-#   74 29                   je short +0x29
-#   44 87 BE C8 01 00 00    xchg [rsi+1C8h], r15d   <-- 7 bytes -> 7x NOP
-#   80 BE 2A 02 00 00 00    cmp byte ptr [rsi+22Ah], 0
-#   75 77                   jne short +0x77
-S1_PREFIX = bytes.fromhex('84c07429')
-S1_STOCK = bytes.fromhex('4487bec8010000')
-S1_PATCHED = bytes.fromhex('90909090909090')
-S1_SUFFIX = bytes.fromhex('80be2a020000007577')
-
-# Site 2 (Bug #2): VA 0x180188396, file offset 0x187796
-#   48 8B 4D B7             mov rcx, [rbp-49h]
-#   E8 4C FD EB FF          call QString::operator==
-#   84 C0                   test al, al
-#   0F 84 B0 00 00 00       je 0x18018844C          <-- 6 bytes -> 6x NOP
-#   48 89 75 97             mov [rbp-69h], rsi
-S2_PREFIX = bytes.fromhex('488b4db7e84cfdebff84c0')
-S2_STOCK = bytes.fromhex('0f84b0000000')
-S2_PATCHED = bytes.fromhex('909090909090')
-S2_SUFFIX = bytes.fromhex('48897597')
-
-PATCH_SITES = (
-    ('bt_starvation_nop', S1_PREFIX, S1_STOCK, S1_PATCHED, S1_SUFFIX),
-    ('gsi_parse_enable', S2_PREFIX, S2_STOCK, S2_PATCHED, S2_SUFFIX),
+# Supported STEALTH_700.dll builds (exact surrounding context matched per site)
+DLL_PROFILES = (
+    {
+        'build_id': 'swarm_ii_1_0_0_67',
+        'known_stock_sha256': 'bf16c6761ef1d8f4a30c3900440f10626be19719fc8a61e6301669655f608485',
+        'sites': (
+            # Site 1 (Bug #1): VA 0x18018EB67, file off 0x18DF67
+            #   84 C0                   test al, al
+            #   74 29                   je short +0x29
+            #   44 87 BE D0 01 00 00    xchg [rsi+1D0h], r15d   <-- 7 bytes -> 7x NOP
+            #   80 BE 32 02 00 00 00    cmp byte ptr [rsi+232h], 0
+            #   75 77                   jne short +0x77
+            (
+                'bt_starvation_nop',
+                bytes.fromhex('84c07429'),
+                bytes.fromhex('4487bed0010000'),
+                bytes.fromhex('90909090909090'),
+                bytes.fromhex('80be32020000007577'),
+            ),
+            # Site 2 (Bug #2): VA 0x18018EF96, file off 0x18E396
+            #   48 8B 4D B7             mov rcx, [rbp-49h]
+            #   E8 1C DD EB FF          call QString::operator==
+            #   84 C0                   test al, al
+            #   0F 84 B0 00 00 00       je 0x18018F04C          <-- 6 bytes -> 6x NOP
+            #   48 89 75 97             mov [rbp-69h], rsi
+            (
+                'gsi_parse_enable',
+                bytes.fromhex('488b4db7e81cddebff84c0'),
+                bytes.fromhex('0f84b0000000'),
+                bytes.fromhex('909090909090'),
+                bytes.fromhex('48897597'),
+            ),
+        ),
+    },
+    {
+        'build_id': 'swarm_ii_pre_1_0_0_67',
+        'known_stock_sha256': '44ad017f98704f1e622fc02b1926489aa48e647106ca2e2937c89b42f9fa53cf',
+        'sites': (
+            # Site 1 (Bug #1): VA 0x180187FA7, file offset 0x1873A7
+            (
+                'bt_starvation_nop',
+                bytes.fromhex('84c07429'),
+                bytes.fromhex('4487bec8010000'),
+                bytes.fromhex('90909090909090'),
+                bytes.fromhex('80be2a020000007577'),
+            ),
+            # Site 2 (Bug #2): VA 0x180188396, file offset 0x187796
+            (
+                'gsi_parse_enable',
+                bytes.fromhex('488b4db7e84cfdebff84c0'),
+                bytes.fromhex('0f84b0000000'),
+                bytes.fromhex('909090909090'),
+                bytes.fromhex('48897597'),
+            ),
+        ),
+    },
 )
 
-KNOWN_STOCK_SHA256 = '44ad017f98704f1e622fc02b1926489aa48e647106ca2e2937c89b42f9fa53cf'
+KNOWN_STOCK_SHA256 = DLL_PROFILES[1]['known_stock_sha256']
+KNOWN_STOCK_SHA256S = frozenset(p['known_stock_sha256'] for p in DLL_PROFILES)
 
 
 def now_utc() -> str:
@@ -96,11 +128,10 @@ def _find_all(data: bytes, pat: bytes) -> list[int]:
     return hits
 
 
-def inspect_dll_bytes(data: bytes) -> dict:
-    """Inspect both patch sites and classify STOCK / PARTIAL / PATCHED / UNKNOWN."""
+def _inspect_with_profile(data: bytes, profile: dict) -> dict:
     sites = {}
     states = []
-    for name, pre, stock, patched, suf in PATCH_SITES:
+    for name, pre, stock, patched, suf in profile['sites']:
         sh = _find_all(data, pre + stock + suf)
         ph = _find_all(data, pre + patched + suf)
         if len(sh) == 1 and len(ph) == 0:
@@ -133,16 +164,37 @@ def inspect_dll_bytes(data: bytes) -> dict:
 
     sha = sha256_bytes(data)
     return {
+        'build_id': profile['build_id'],
         'state': overall,
         'size_bytes': len(data),
         'sha256': sha,
-        'matches_known_stock_sha256': sha == KNOWN_STOCK_SHA256,
+        'matches_known_stock_sha256': sha == profile['known_stock_sha256'],
         'sites': sites,
+        '_profile': profile,
+    }
+
+
+def inspect_dll_bytes(data: bytes) -> dict:
+    """Inspect both patch sites across all supported Swarm II DLL builds."""
+    for profile in DLL_PROFILES:
+        res = _inspect_with_profile(data, profile)
+        if res['state'] != 'UNKNOWN':
+            return res
+    sha = sha256_bytes(data)
+    return {
+        'build_id': None,
+        'state': 'UNKNOWN',
+        'size_bytes': len(data),
+        'sha256': sha,
+        'matches_known_stock_sha256': sha in KNOWN_STOCK_SHA256S,
+        'sites': {},
+        '_profile': None,
     }
 
 
 def _strip_internal(info: dict) -> dict:
     return {
+        'build_id': info.get('build_id'),
         'state': info['state'],
         'size_bytes': info['size_bytes'],
         'sha256': info['sha256'],
@@ -159,11 +211,11 @@ def apply_patch_bytes(data: bytes) -> tuple[bytes, dict]:
     info = inspect_dll_bytes(data)
     if info['state'] == 'PATCHED':
         return data, {**_strip_internal(info), 'changed': False}
-    if info['state'] not in ('STOCK', 'PARTIAL'):
+    if info['state'] not in ('STOCK', 'PARTIAL') or not info.get('_profile'):
         raise RuntimeError(f"Refusing to patch: DLL state is {info['state']}")
     out = bytearray(data)
     applied_sites = []
-    for name, _pre, stock, patched, _suf in PATCH_SITES:
+    for name, _pre, stock, patched, _suf in info['_profile']['sites']:
         sinfo = info['sites'][name]
         if sinfo['state'] == 'STOCK':
             off = sinfo['file_offset_int']
@@ -172,13 +224,14 @@ def apply_patch_bytes(data: bytes) -> tuple[bytes, dict]:
             applied_sites.append({'site': name, 'offset': hex(off), 'bytes': len(patched)})
     out_bytes = bytes(out)
     post = inspect_dll_bytes(out_bytes)
-    if post['state'] != 'PATCHED':
+    if post['state'] != 'PATCHED' or post['build_id'] != info['build_id']:
         raise RuntimeError('Post-patch self-verification failed')
     diffs = sum(1 for a, b in zip(data, out_bytes) if a != b)
     expected_diffs = sum(s['bytes'] for s in applied_sites)
     if diffs != expected_diffs:
         raise RuntimeError(f'Expected {expected_diffs} changed bytes, got {diffs}')
     return out_bytes, {
+        'build_id': info['build_id'],
         'changed': True,
         'sites_patched': applied_sites,
         'before_sha256': info['sha256'],
@@ -192,10 +245,10 @@ def restore_stock_bytes(data: bytes) -> tuple[bytes, dict]:
     info = inspect_dll_bytes(data)
     if info['state'] == 'STOCK':
         return data, {**_strip_internal(info), 'changed': False}
-    if info['state'] not in ('PATCHED', 'PARTIAL'):
+    if info['state'] not in ('PATCHED', 'PARTIAL') or not info.get('_profile'):
         raise RuntimeError(f"Refusing to restore: DLL state is {info['state']}")
     out = bytearray(data)
-    for name, _pre, stock, patched, _suf in PATCH_SITES:
+    for name, _pre, stock, patched, _suf in info['_profile']['sites']:
         sinfo = info['sites'][name]
         if sinfo['state'] == 'PATCHED':
             off = sinfo['file_offset_int']
@@ -203,9 +256,10 @@ def restore_stock_bytes(data: bytes) -> tuple[bytes, dict]:
             out[off : off + len(patched)] = stock
     out_bytes = bytes(out)
     post = inspect_dll_bytes(out_bytes)
-    if post['state'] != 'STOCK':
+    if post['state'] != 'STOCK' or post['build_id'] != info['build_id']:
         raise RuntimeError('Post-restore self-verification failed')
     return out_bytes, {
+        'build_id': info['build_id'],
         'changed': True,
         'before_sha256': info['sha256'],
         'after_sha256': post['sha256'],
@@ -213,7 +267,9 @@ def restore_stock_bytes(data: bytes) -> tuple[bytes, dict]:
     }
 
 
-def backup_path_for(dll_path: Path) -> Path:
+def backup_path_for(dll_path: Path, build_id: str | None = None) -> Path:
+    if build_id and build_id != 'swarm_ii_pre_1_0_0_67':
+        return dll_path.with_suffix(f'{dll_path.suffix}.{build_id}.stock.bak')
     return dll_path.with_suffix(dll_path.suffix + '.stock.bak')
 
 
@@ -223,7 +279,7 @@ def run(args) -> dict:
         raise FileNotFoundError(f'STEALTH_700.dll not found at: {dll_path}')
     raw = dll_path.read_bytes()
     info = inspect_dll_bytes(raw)
-    bak = backup_path_for(dll_path)
+    bak = backup_path_for(dll_path, info.get('build_id'))
 
     want_apply = bool(args.apply)
     want_restore = bool(args.restore_stock)
