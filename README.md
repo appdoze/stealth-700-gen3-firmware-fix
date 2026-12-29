@@ -1,15 +1,15 @@
 # Fixing Turtle Beach Stealth 700PC Gen 3 Intermittent Audio Dropouts (Firmware Reverse Engineering & Binary Patches)
 
-> **TL;DR:** The infamous Stealth 700PC Gen 3 "PC audio goes permanently silent while Windows keeps playing" bug is caused by **two firmware race conditions** triggered when the 2.4 GHz wireless link rebuilds during active playback—one on the **USB transmitter (`AB1565`)** and one on the **headset main processor (`AB1568`)**. Neither Windows reinstalls, driver swaps, USB power settings, nor warranty replacements fix it because the bugs live inside the shipped firmware (`6.163.1646.0`).
+> **TL;DR:** The infamous Stealth 700PC Gen 3 "PC audio goes permanently silent while Windows keeps playing" bug is caused by **three firmware bugs** inside shipped firmware `6.163.1646.0`—**two on the USB transmitter (`AB1565`)** (Mode B reconnect-before-stop race + **Mode C DSP silence-sleep deadlock**, added in `v1.3.0`) and **one on the headset main processor (`AB1568`)** (Mode A skipped unmute race). Neither Windows reinstalls, driver swaps, USB power settings, nor warranty replacements fix them because all three live inside the shipped firmware (`6.163.1646.0`).
 >
 > This repository documents the complete reverse-engineering investigation and provides **open-source, SHA-256-pinned Python tooling** to:
 > 1. Take a strictly read-only backup of your dongle & headset NOR flash + calibration/pairing partitions (`NVDM1`/`NVDM2`).
 > 2. Build minimal Thumb-2 binary patches locally from your own installed Swarm II `6.163.1646.0` packages (no proprietary vendor binaries are distributed here).
 > 3. Repack valid Airoha FOTA `.bin` images, flash them safely via Swarm II's own `AirohaHidCoreLib.dll`, verify the patched bytes live on silicon, and roll back to 100% stock firmware at any time.
-> 4. **(New in v1.1.0 — No Firmware Flash Required)** Safely unlock the factory **low-volume `-12 dB` pre-gain & `100:1` `-6 dBFS` brickwall limiter** (`NVKey 0x5008` / `0x5019`, leaving the `0 dB` safety limiter `0x501B` intact) with automatic backup & 1-command stock restore.
+> 4. **(Updated in v1.3.0 — No Firmware Flash Required)** Safely unlock the factory **low-volume `-12 dB` pre-gain & `100:1` `-6 dBFS` brickwall limiter** (`NVKey 0x5008` / `0x5019`, leaving the `0 dB` safety limiter `0x501B` intact) with the new **pop-free `clean` (`-3.5 dBFS`) recommended preset** (zero clipping/pops all the way to 100% volume), automatic backup & 1-command stock restore.
 > 5. **(Updated in v1.2.0)** Fix **both halves** of the **stuck battery % bug**:
->    - **PC side (`patch_swarm_battery_poll.py`):** Patches `STEALTH_700.dll` (now supporting both **Swarm II `1.0.0.67`** and pre-`1.0.0.67` builds) so Swarm II polls and updates battery % every ~15 seconds.
->    - **Headset `rx_slave` firmware (`build_rx_slave_battery_patch.py` + `rx-battery-patched` / `rx-all-patched`):** Fixes the underlying `rx_slave` CoAP server bug where `"240"` (`BatteryLevel`) froze at its boot-time value (e.g. `100%` after unplugging) forever. Re-arms `event 0x17` every 15 seconds so Swarm II shows live unplugged drain accurately (`84% → 82%` verified live).
+>    - **PC side (`patch_swarm_battery_poll.py`):** Patches `STEALTH_700.dll` (supporting both **Swarm II `1.0.0.67`** and pre-`1.0.0.67` builds) so Swarm II polls and updates battery % every ~15 seconds.
+>    - **Headset `rx_slave` firmware (`build_rx_slave_battery_patch.py` + `rx-battery-patched` / `rx-all-patched`):** Fixes the underlying `rx_slave` CoAP server bug where `"240"` (`BatteryLevel`) froze at its boot-time value (e.g. `100%` after unplugging) forever. Re-arms `event 0x17` every 15 seconds so Swarm II shows live unplugged drain accurately (`84% → 82% → 58%` verified live).
 
 ---
 
@@ -25,9 +25,10 @@
 
 1. [The Symptom & Why Normal Fixes Fail](#1-the-symptom--why-normal-fixes-fail)
 2. [Hardware & Firmware Architecture](#2-hardware--firmware-architecture)
-3. [Root Cause Deep-Dive: Two Failure Modes](#3-root-cause-deep-dive-two-failure-modes)
-   - [Trigger: Mid-Playback Wireless Link Rebuild](#trigger-mid-playback-wireless-link-rebuild)
+3. [Root Cause Deep-Dive: Three Failure Modes](#3-root-cause-deep-dive-three-failure-modes)
+   - [Trigger: Mid-Playback Wireless Link Rebuild & DSP Silence Sleep](#trigger-mid-playback-wireless-link-rebuild--dsp-silence-sleep)
    - [Mode B: Transmitter Restart Race (`tx_cm4.bin`)](#mode-b-transmitter-restart-race-tx_cm4bin)
+   - [Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, New in v1.3.0)](#mode-c-transmitter-silence-sleep-deadlock-tx_cm4bin-new-in-v130)
    - [Mode A: Headset Skipped Unmute Race (`rx_master_cm4.bin`)](#mode-a-headset-skipped-unmute-race-rx_master_cm4bin)
    - [Why Voice Prompts Still Play During Silence (DSP0 Architecture)](#why-voice-prompts-still-play-during-silence-dsp0-architecture)
 4. [Binary Patches (Exact Assembly)](#4-binary-patches-exact-assembly)
@@ -70,18 +71,19 @@ Inspecting Swarm II's cached update packages (`C:\Program Files\Turtle Beach Swa
 
 ---
 
-## 3. Root Cause Deep-Dive: Two Failure Modes
+## 3. Root Cause Deep-Dive: Three Failure Modes
 
-### Trigger: Mid-Playback Wireless Link Rebuild
+### Trigger: Mid-Playback Wireless Link Rebuild & DSP Silence Sleep
 
-Every documented dropout occurred immediately after an unsolicited transmitter/headset ULL link rebuild (`RACE 0x2CB1` peer remove/add + `RACE 0x2C80` state transition + Swarm II `UP TX 410` / `Inf` refresh) while Windows kept the USB playback stream open—triggered by RF interference, walking near range limits, or USB audio format changes.
+Modes A and B occur immediately after an unsolicited transmitter/headset ULL link rebuild (`RACE 0x2CB1` peer remove/add + `RACE 0x2C80` state transition + Swarm II `UP TX 410` / `Inf` refresh) while Windows keeps the USB playback stream open. **Mode C** (caught live on silicon in `v1.3.0` even with Mode A and Mode B already patched!) occurs **without any disconnect/reconnect at all**, triggered by TX's own DSP silence-detection power-saving state machine.
 
-Swarm II's `BT/320` log key (`TxLinkQuality`, emitted every ~10 s only when the headset receives no wireless audio) separates dropouts into two distinct failure modes:
+Swarm II's `BT/320` log key (`TxLinkQuality`, emitted every ~10 s only when the headset receives no wireless audio) plus live TX/RX RAM separates dropouts into three distinct failure modes:
 
 | Failure Mode | Transmitter Over the Air | Swarm `BT/320` During Playback | Observed Workaround Before Patching | Root Cause Processor |
 | --- | --- | --- | --- | --- |
 | **Mode A (Headset silent)** | Still transmitting | Absent | EQ toggle sometimes recovers; restarting stream recovers | **Headset `rx_master` (`AB1568`)** |
-| **Mode B (Transmitter silent)** | Stopped transmitting | Every ~10 s | EQ toggle **fails** (prompt is audible); switching Windows output recovers | **USB TX dongle (`AB1565`)** |
+| **Mode B (Transmitter wedged on reconnect)** | Stopped transmitting (`handle=-1, flags=0x4`) | Every ~10 s | EQ toggle **fails**; switching Windows output recovers | **USB TX dongle (`AB1565`)** |
+| **Mode C (Transmitter stuck in silence-sleep)** | Air CIS torn down (`is_silence_mode=1`, `app_active=1`, no `UP TX 410`) | Every ~10 s | EQ toggle **fails**; switching Windows output / format restart recovers | **USB TX dongle (`AB1565`)** |
 
 ---
 
@@ -96,6 +98,16 @@ When the wireless link drops briefly and reconnects before the TX dongle's async
    - Stream 1 is now stuck at `active=0, requested=1, flags=0x04, handle=-1` with no USB forwarding callback.
    - Because `0x080D0208` still ACKs USB packets and discards buffered bytes when callback `0x1422647C` is null, Windows sees zero USB errors while the transmitter sends silence over the air!
    - Even worse, subsequent retries see `flags & 4` stuck and bail out until the host tears down/reopens the stream.
+
+---
+
+### Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, New in v1.3.0)
+
+Caught live on silicon while **both** Mode A and Mode B patches were active (zero `UP TX 410` disconnect events in Swarm II's log, Windows actively playing audio at `peak = 0.2830`):
+
+1. **DSP silence-sleep entry (`0x0811A980` → `0x0811A8BC(1, 1)`):** After 4 seconds of silence/low-level audio while Windows keeps the USB interface open, TX's DSP silence detector fires `is_silence = 1`. CM4 sets global `is_silence_mode` (`[0x1422BEF0 + 0xE5]` = `0x1422BFD5`) = `1`, clears `active_audio_mask` (`0x1422BFD4`) = `0`, stops Stream 1, and tears down the wireless ULL2 air CIS (`tx_ull_stream = 0`, `channel = 4`, `rx_ull_stream = 0`, `channel = 4`, `radio0 = 0xFFFF0406`).
+2. **Silence-monitor reopen (`0x0811AB78` → `0x0811A3B4` → `0x0811AE34`):** TX immediately reopens USB Stream 1 in silence-monitor-only mode (`open_param + 0xD8 = 1` at `0x0811A452`). When start completes (`0x0811AE34`), **`0x0811AE7A` sees `is_silence_mode == 1` and intentionally skips `notify_ull_cb(0)`** (leaving the wireless air CIS **dead**), while `0x0811A1AC` sets **`app_active = 1`** and **`in_silence_sleep = 1`** (`0x1422BF3C`).
+3. **Permanent deadlock:** If non-silent audio resumes during the reopen window (or DSP never emits a fresh `1 → 0` transition), CM4 waits forever for a wakeup callback that never comes. Because `app_active` is already `1`, continuous Windows playback never triggers a new USB-start event — leaving the headset silent until you force Windows to close and reopen the USB audio interface (`Restart headset stream.cmd`).
 
 ---
 
@@ -132,12 +144,16 @@ Disassembling `rx_master` Section 0 (Xtensa HiFi Mini DSP0 at `0x08013000`) expl
 
 Both patches are minimal, position-exact Thumb-2 detours placed inside verified trailing `0xFF` padding at the end of each CM4 section (leaving every existing function offset, NVkey layout, and immutable flash identity word untouched).
 
-### Patch 1 — TX Mode B Fix (`tx_cm4.bin`, 50 bytes)
-- **Hook site:** `0x0811A80A` inside `0x0811A770`
+### Patch 1 — TX Mode B + Mode C Fix (`tx_cm4.bin`, 50-byte cave + 2-byte branch)
+- **Mode B hook site:** `0x0811A80A` inside `0x0811A770`
   - Original: `ff f7 67 f9` (`bl #0x08119adc` — sets `flags |= 4` unconditionally)
   - Patched: `db f0 79 f8` (`bl #0x081f5900`)
-- **Code cave (`0x081F5900`, inside 2,000-byte blank `0xFF` tail):**
+- **Mode B code cave (`0x081F5900`, inside 2,000-byte blank `0xFF` tail):**
   If `stream->handle` (`[r5, #8]`) is `-1`, re-initialize the handle via `0x0811A3B4` using live submode/config queries (`0x08117C44`, `0x08117F28`). Only set `flags |= 4` (`0x08119ADC`) if `handle != -1` afterward—preventing both the stall and any stuck `STARTING` flag if init fails.
+- **Mode C patch site (`0x0811A2FE` inside `0x0811A1AC`, USB Stream 0 & Stream 1 start-complete handler):**
+  - Original: `92 d1` (`bne #0x0811a226`)
+  - Patched: `92 e7` (`b #0x0811a226`)
+  - Skips registering TX's DSP silence-sleep detector (`0x080FCCF8`), keeping `stream[+0x1B] = 0`, `stream[+0x1C] = 0`, and `is_silence_mode (+0xE5) = 0`. Normal Windows USB idle teardown (`SetInterface alt=0` → `0x08115D70` → `0x0811A074` → `0x08113E60`) still tears down the wireless air CIS cleanly when playback stops; if an app holds WASAPI open sending silence, TX keeps the air CIS warm (`channel = 7`) instead of tearing it down after 4 s (eliminating Mode C deadlocks and wake-up clipping).
 
 ```asm
 0x081f5900: push    {r4, r7, lr}
@@ -349,10 +365,10 @@ Both `--probe-info` commands must return `"success": true` (`6.163.1646.0` on TX
    python -B analysis\firmware-patches\verify_live_patch.py --run
    ```
 3. Confirm the output reports:
-   - `"tx": { ..., "status": "PATCHED" }` (`0x0811a808 = 0xf0db2104`, `0x0811a80c = 0xf995f879`, `0x081f5900 = 0xf995b590`, `0x081f5904 = 0x1c5b3008`)
-   - `"rx_master": { ..., "status": "PATCHED" }` (`0x08165f3c = 0xfc60f145`, `0x082ab800 = 0x782cb517`, `0x082ab804 = 0x702b2307`)
+   - `"tx": { ..., "status": "PATCHED" }` (`0x0811a2fc = 0xe7922b00` [Mode C], `0x0811a808 = 0xf0db2104`, `0x0811a80c = 0xf995f879`, `0x081f5900 = 0xf995b590`, `0x081f5904 = 0x1c5b3008` [Mode B])
+   - `"rx_master": { ..., "status": "PATCHED" }` (`0x08165f3c = 0xfc60f145`, `0x082ab800 = 0x782cb517`, `0x082ab804 = 0x702b2307` [Mode A])
 
-Both Mode B (TX) and Mode A (headset) fixes are now active simultaneously!
+All three silent-audio fixes (Mode B + Mode C on TX, Mode A on headset) are now active simultaneously!
 
 ---
 
@@ -396,8 +412,9 @@ Many Stealth 700 Gen 3 users report that the headset sounds noticeably quieter o
 | Preset | `0x5008` Pre-Gain | `0x5019` Limiter (Thresh / Ratio / Makeup) | 0 dBFS Peak | Change vs Stock |
 | --- | :---: | :---: | :---: | --- |
 | `stock` | `-12.0 dB` | `-16.0 dB / 100:1 / +10.0 dB` | `-5.96 dBFS` | Factory baseline |
-| `balanced` *(Recommended)* | `-6.0 dB` | `-6.0 dB / 10:1 / +6.0 dB` | **`0.0 dBFS`** | **+5.96 dB peaks, +2.0 dB avg**, 6 dB EQ headroom, zero brickwall crush |
-| `loud` | `-3.0 dB` | `-4.0 dB / 10:1 / +3.5 dB` | **`-0.4 dBFS`** | **+5.56 dB peaks, +2.5 dB avg**, gentle `10:1` limiting on hot EQ boosts |
+| `clean` *(Recommended)* | `-6.0 dB` | `-6.0 dB / 20:1 / +2.5 dB` | **`-3.5 dBFS`** | **+2.46 dB peaks**, 6 dB EQ headroom, **verified 100% pop/glitch-free up to 100% volume** |
+| `balanced` | `-6.0 dB` | `-6.0 dB / 10:1 / +6.0 dB` | **`0.0 dBFS`** | **+5.96 dB peaks, +2.0 dB avg** (may pop/glitch above ~70% volume on hot tracks) |
+| `loud` | `-3.0 dB` | `-4.0 dB / 10:1 / +3.5 dB` | **`-0.4 dBFS`** | **+5.56 dB peaks, +2.5 dB avg** (may clip at high headset volume) |
 | `max-clean` | `0.0 dB` | `-0.5 dB / 10:1 / 0.0 dB` | **`-0.45 dBFS`** | **+5.51 dB peaks, +2.0 dB avg**, pure unity bypass |
 
 **Usage (Swarm II closed, headset powered ON and connected to the USB transmitter):**
@@ -406,8 +423,8 @@ Many Stealth 700 Gen 3 users report that the headset sounds noticeably quieter o
 # 1. Read-only live inspection (writes zero bytes)
 python -B analysis\firmware-patches\tune_volume_limiter.py --status
 
-# 2. Apply the recommended balanced preset (backs up live bytes first, verifies readback)
-python -B analysis\firmware-patches\tune_volume_limiter.py --preset balanced --apply --confirm-write
+# 2. Apply the recommended pop-free clean preset (backs up live bytes first, verifies readback)
+python -B analysis\firmware-patches\tune_volume_limiter.py --preset clean --apply --confirm-write
 
 # 3. Restore exact factory stock at any time
 python -B analysis\firmware-patches\tune_volume_limiter.py --restore-stock --confirm-write
@@ -507,13 +524,16 @@ python -B analysis\firmware-patches\test_volume_and_swarm_fixes.py
 | Stock RX_s FOTA (`VTB_2264_THUNDERBIRD_RX_s_fota_package_v6_163_1646.bin`) | 1,145,700 B | `1e69a5b721edd60e37857d520068875e26621f8fe40afca45bb4e44c5666c67a` |
 | Stock TX CM4 section (`0x080B1000`) | 1,331,200 B | `654137a655e2fbbdc438b882453d3fc3faa7ecf9e0ece26362998458ceda0781` |
 | Stock RX_m CM4 section (`0x08133000`) | 1,544,192 B | `f65d39769a6fa3335a87523826b6ae29cda111f8525bc2d4d13232d8ae421e96` |
-| Patched TX CM4 section (`tx_cm4_patched.bin`) | 1,331,200 B | `53617fb9bdd04b40cb1a6d9b83cfffa804caa9a99e3ee0ecc3a303884fb49d51` |
-| Patched RX_m CM4 section (`rx_master_cm4_patched.bin`) | 1,544,192 B | `7305d4ec4475538f4734eca810e4b3b13927acdb100f38a2889faa6e2f8eeb17` |
-| Patched TX FOTA (`VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin`) | 1,153,013 B | `5868a83d7c26646c345a9ecb1d78497406e066e0f4d279a400b7fe93ce3e224d` |
-| Patched RX_m FOTA (`VTB_2264_THUNDERBIRD_RX_m_fota_patched_v6_163_1646.bin`) | 1,643,234 B | `8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108` |
-| Swarm II `AirohaHidCoreLib.dll` | 1,990,656 B | `c6527d4e5c4632ed104c1a7f9e7d9ecfa2b57b2a31636409cafa93e20ddd751d` |
-| Stock Swarm II `STEALTH_700.dll` | 12,530,640 B | `44ad017f98704f1e622fc02b1926489aa48e647106ca2e2937c89b42f9fa53cf` |
-| Patched Swarm II `STEALTH_700.dll` (13-byte battery poll fix) | 12,530,640 B | `141e01b2ddb480b8de592a6c788a735eb8f31b17769dc20fc6b38e8c6b7b75b3` |
+| Patched TX CM4 section (`tx_cm4_patched.bin`, Mode B + Mode C) | 1,331,200 B | `06cae3cf303e43e91bb036ae6aa8a2257c5184ee3cbbe7f5d9d7c73e384def98` |
+| Patched RX_m CM4 section (`rx_master_cm4_patched.bin`, Mode A) | 1,544,192 B | `7305d4ec4475538f4734eca810e4b3b13927acdb100f38a2889faa6e2f8eeb17` |
+| Patched TX FOTA (`VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin`, Mode B + Mode C) | 1,153,009 B | `fd37d2a77c0e5888d6413d93b0a7be9b94aa08becbc57c315f6f22ac9004a612` |
+| Patched RX_m FOTA (`VTB_2264_THUNDERBIRD_RX_m_fota_patched_v6_163_1646.bin`, Mode A) | 1,643,234 B | `8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108` |
+| Swarm II `AirohaHidCoreLib.dll` (`1.0.0.67`) | 1,990,656 B | `7c69d61859f639dde55a4c0e480bce5b7cadb41ce0a31addf030868031488365` |
+| Swarm II `AirohaHidCoreLib.dll` (pre-`1.0.0.67`) | 1,990,656 B | `c6527d4e5c4632ed104c1a7f9e7d9ecfa2b57b2a31636409cafa93e20ddd751d` |
+| Stock Swarm II `STEALTH_700.dll` (`1.0.0.67`) | 2,705,360 B | `bf16c6761ef1d8f4a30c3900440f10626be19719fc8a61e6301669655f608485` |
+| Patched Swarm II `STEALTH_700.dll` (`1.0.0.67`, 13-byte battery poll fix) | 2,705,360 B | `a9bef42c8f0499aa3dc5663db89ca00357c73882c13718e7968d9a8a86294e7d` |
+| Stock Swarm II `STEALTH_700.dll` (pre-`1.0.0.67`) | 12,530,640 B | `44ad017f98704f1e622fc02b1926489aa48e647106ca2e2937c89b42f9fa53cf` |
+| Patched Swarm II `STEALTH_700.dll` (pre-`1.0.0.67`, 13-byte battery poll fix) | 12,530,640 B | `141e01b2ddb480b8de592a6c788a735eb8f31b17769dc20fc6b38e8c6b7b75b3` |
 
 ### Verified Retail NOR Flash Partition Layouts
 

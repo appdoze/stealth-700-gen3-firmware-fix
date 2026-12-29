@@ -80,19 +80,26 @@ PRESETS = {
         'comp_makeup_db': 10.0,
         'description': 'Factory stock (-12 dB pre-gain, 100:1 limiter at -16 dB +10 dB makeup -> -6.0 dBFS ceiling)',
     },
+    'clean': {
+        'pre_gain_db': -6.0,
+        'comp_thresh_db': -6.0,
+        'comp_ratio': 20.0,
+        'comp_makeup_db': 2.5,
+        'description': 'Recommended: pop-free up to 100% volume (-3.5 dBFS ceiling, +2.5 dB peaks vs stock, 6 dB EQ headroom)',
+    },
     'balanced': {
         'pre_gain_db': -6.0,
         'comp_thresh_db': -6.0,
         'comp_ratio': 10.0,
         'comp_makeup_db': 6.0,
-        'description': 'Recommended: +6 dB peak unlock (0.0 dBFS ceiling), keeps 6 dB EQ headroom, zero dynamic crushing',
+        'description': 'Higher ceiling (+6 dB peak unlock, 0.0 dBFS ceiling, 6 dB EQ headroom; may pop above ~70% volume on hot tracks)',
     },
     'loud': {
         'pre_gain_db': -3.0,
         'comp_thresh_db': -4.0,
         'comp_ratio': 10.0,
         'comp_makeup_db': 3.5,
-        'description': 'Louder average & peaks (+5.5 dB peaks, +2.5 dB average vs stock), gentle 10:1 limiting on EQ peaks',
+        'description': 'Louder average & peaks (+5.5 dB peaks, +2.5 dB average vs stock; may clip at very high headset volume)',
     },
     'max-clean': {
         'pre_gain_db': 0.0,
@@ -447,7 +454,7 @@ class DirectHidRaceClient:
 def resolve_target_params(args) -> tuple[str, dict]:
     if args.restore_stock:
         return 'stock', dict(PRESETS['stock'])
-    preset_name = args.preset or 'balanced'
+    preset_name = args.preset or 'clean'
     if preset_name not in PRESETS:
         raise ValueError(f'Unknown preset {preset_name!r}; allowed: {sorted(PRESETS)}')
     params = dict(PRESETS[preset_name])

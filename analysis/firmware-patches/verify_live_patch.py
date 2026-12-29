@@ -32,6 +32,7 @@ from stealth_recovery import HidWriter, now
 
 # Exact 4-byte aligned flash words verified from stock vs patched CM4 binaries (6.163.1646.0)
 TX_PATCH_WORDS = {
+    'mode_c':  (0x0811A2FC, 0xD1922B00, 0xE7922B00),
     'hook_lo': (0x0811A808, 0xF7FF2104, 0xF0DB2104),
     'hook_hi': (0x0811A80C, 0xF995F967, 0xF995F879),
     'cave_0':  (0x081F5900, 0xFFFFFFFF, 0xF995B590),

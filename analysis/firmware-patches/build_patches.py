@@ -198,7 +198,7 @@ def build():
     assert hashlib.sha256(tx_orig).hexdigest() == TX_ORIG_SHA
     assert hashlib.sha256(rx_orig).hexdigest() == RX_ORIG_SHA
 
-    # --- Build TX patch ---
+    # --- Build TX patch (Mode B + Mode C) ---
     tx_patched = bytearray(tx_orig)
     tx_hook_addr = 0x0811A80A
     tx_hook_off = tx_hook_addr - TX_BASE
@@ -211,6 +211,20 @@ def build():
     tx_new_hook = thumb_bl(tx_hook_addr, TX_CAVE_ADDR)
     tx_patched[tx_hook_off : tx_hook_off + 4] = tx_new_hook
     tx_patched[tx_cave_off : tx_cave_off + len(tx_cave_code)] = tx_cave_code
+
+    # Mode C fix: inside 0x0811A1AC (USB stream start-complete handler), skip DSP silence-sleep
+    # registration (0x080FCCF8) by changing `bne 0x0811a226` (92 d1) -> `b 0x0811a226` (92 e7).
+    # Prevents TX from entering silence-sleep deadlock (`flag_e5=1`, `stream[+0x1C]=1`, air CIS down
+    # while `app_active=1`) when DSP misses non-silence wakeup. Normal USB idle stop (SetInterface
+    # alt=0 -> 0x08115D70 -> 0x0811A074 -> 0x08113E60) still tears down air CIS cleanly.
+    tx_mode_c_addr = 0x0811A2FE
+    tx_mode_c_off = tx_mode_c_addr - TX_BASE
+    tx_mode_c_orig = bytes(tx_patched[tx_mode_c_off : tx_mode_c_off + 2])
+    assert tx_mode_c_orig == bytes.fromhex('92d1'), f'Unexpected TX Mode C bytes: {tx_mode_c_orig.hex()}'
+    tx_mode_c_new = bytes.fromhex('92e7')
+    tx_mode_c_disasm = disasm_bytes(tx_mode_c_new, tx_mode_c_addr)
+    assert any('b ' in line and '#0x811a226' in line for line in tx_mode_c_disasm), f'Unexpected Mode C disasm: {tx_mode_c_disasm}'
+    tx_patched[tx_mode_c_off : tx_mode_c_off + 2] = tx_mode_c_new
 
     tx_out = OUT_DIR / 'tx_cm4_patched.bin'
     tx_out.write_bytes(bytes(tx_patched))
@@ -236,7 +250,7 @@ def build():
         'firmware_version': '6.163.1646.0',
         'status': 'offline_unicorn_candidate_only_not_flashed',
         'tx_patch': {
-            'purpose': 'Fix Mode B TX reconnect-before-stop race: re-init handle==-1 inside 0x0811A770 before setting flags|=4, and avoid wedging flags|=4 if init fails.',
+            'purpose': 'Fix Mode B TX reconnect-before-stop race (0x0811A80A -> 0x081F5900) + Mode C silence-sleep deadlock (0x0811A2FE: bne -> b 0x0811A226 skips DSP silence-sleep registration while preserving normal USB alt=0 teardown).',
             'original_sha256': TX_ORIG_SHA,
             'patched_sha256': hashlib.sha256(tx_patched).hexdigest(),
             'hook_addr': hex(tx_hook_addr),
@@ -244,6 +258,11 @@ def build():
             'hook_orig_disasm': disasm_bytes(tx_orig_hook, tx_hook_addr),
             'hook_new_hex': tx_new_hook.hex(),
             'hook_new_disasm': disasm_bytes(tx_new_hook, tx_hook_addr),
+            'mode_c_addr': hex(tx_mode_c_addr),
+            'mode_c_orig_hex': tx_mode_c_orig.hex(),
+            'mode_c_orig_disasm': disasm_bytes(tx_mode_c_orig, tx_mode_c_addr),
+            'mode_c_new_hex': tx_mode_c_new.hex(),
+            'mode_c_new_disasm': tx_mode_c_disasm,
             'cave_addr': hex(TX_CAVE_ADDR),
             'cave_len': len(tx_cave_code),
             'cave_disasm': disasm_bytes(tx_cave_code, TX_CAVE_ADDR),

@@ -216,10 +216,64 @@ def run_tx_suite(tx_bytes, is_patched):
         assert fail_state == dict(active=0, requested=1, flags='0x4', handle=-1)
         recover_state = None
 
+    # 4. Mode C silence-sleep deadlock prevention (0x0811A2FE: bne -> b 0x0811A226)
+    vm_c = make_tx_vm(tx_bytes)
+    vm_c.stubs[0x080FCCF8] = lambda m: (vm_c.events.append(f'silence_detect_start(id={m.reg_read(R0):#x})'), 0)[1]
+    vm_c.stubs[0x08119F78] = lambda m: (vm_c.events.append(f'apply_mixer_volume(s={m.reg_read(R0)})'), 0)[1]
+    vm_c.stubs[0x08119C34] = lambda m: (vm_c.events.append(f'notify_ull_cb(ev={m.reg_read(R0)})'), 0)[1]
+    # Fresh stream 1 starting (active=0, requested=1, flags=0x4, handle=0, +0x1B=0, +0x1C=0, +0xE4=0, +0xE5=0)
+    s1 = 0x1422BF20
+    vm_c.put(s1 + 3, 0, 1)
+    vm_c.put(s1 + 4, 1, 1)
+    vm_c.put(s1 + 6, 4, 2)
+    vm_c.put(s1 + 8, 0, 1)
+    vm_c.put(s1 + 0x1B, 0, 1)
+    vm_c.put(s1 + 0x1C, 0, 1)
+    vm_c.put(0x1422BFD4, 0, 1)  # +0xE4 active_audio_mask
+    vm_c.put(0x1422BFD5, 0, 1)  # +0xE5 is_silence_mode
+    vm_c.run(0x0811AE34, r0=0)  # Stream 1 START_COMPLETE
+    s1_after_start = tx_s1_state(vm_c)
+    s1_1b = vm_c.get(s1 + 0x1B)
+    s1_1c = vm_c.get(s1 + 0x1C)
+    e5_after = vm_c.get(0x1422BFD5)
+    # Check whether 0x08119B64 (should_enter_silence_sleep) returns 1 or 0 when +0xE4==0
+    vm_c.put(0x1422BFD4, 0, 1)
+    would_enter_sleep = vm_c.run(0x08119B64)
+    # Also verify Stream 0 start-complete path (0x0811A1AC(0)) does not register silence detect
+    s0 = 0x1422BF00
+    vm_c.put(s0 + 3, 0, 1)
+    vm_c.put(s0 + 4, 1, 1)
+    vm_c.put(s0 + 6, 4, 2)
+    vm_c.put(s0 + 8, 1, 1)
+    vm_c.put(s0 + 0x1B, 0, 1)
+    vm_c.run(0x0811A1AC, r0=0)
+    s0_1b = vm_c.get(s0 + 0x1B)
+    # Verify normal USB idle stop (0x0811A074(1, 1)) still stops Stream 1 cleanly
+    vm_c.run(0x0811A074, r0=1, r1=1)
+
+    assert s1_after_start == dict(active=1, requested=1, flags='0x0', handle=0), f'Bad start state: {s1_after_start}'
+    assert 'notify_ull_cb(ev=0)' in vm_c.events, f'Missing ULL start notify: {vm_c.events}'
+    assert 'apply_mixer_volume(s=1)' in vm_c.events, f'Missing mixer volume apply: {vm_c.events}'
+    assert 'audio_tx_stop(h=0)' in vm_c.events, f'Normal USB stop broken: {vm_c.events}'
+    if is_patched:
+        assert not any(e.startswith('silence_detect_start') for e in vm_c.events), f'Patched TX registered silence detect: {vm_c.events}'
+        assert s1_1b == 0 and s0_1b == 0 and s1_1c == 0 and e5_after == 0, (s1_1b, s0_1b, s1_1c, e5_after)
+        assert would_enter_sleep == 0, f'Patched TX would still enter silence sleep: {would_enter_sleep}'
+    else:
+        assert 'silence_detect_start(id=0x47)' in vm_c.events, f'Stock TX did not register silence detect: {vm_c.events}'
+        assert s1_1b == 1 and s0_1b == 1 and would_enter_sleep == 1, (s1_1b, s0_1b, would_enter_sleep)
+
     return dict(
         healthy_control=dict(state=ok_state, started=True, events=vm_ok.events),
         mode_b_race=dict(state=race_state, started=race_started, events=vm_race.events),
         init_fail_no_wedge=dict(after_fail=fail_state, after_recovery=recover_state),
+        mode_c_silence_sleep=dict(
+            s1_after_start=s1_after_start,
+            s1_silence_detect_enabled=s1_1b,
+            s0_silence_detect_enabled=s0_1b,
+            would_enter_sleep=would_enter_sleep,
+            events=vm_c.events,
+        ),
     )
 
 

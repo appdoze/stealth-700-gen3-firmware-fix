@@ -43,7 +43,7 @@ def find_dll():
 def main():
     dll_path = find_dll()
     dll_sha = hashlib.sha256(dll_path.read_bytes()).hexdigest()
-    assert dll_sha == EXPECTED_DLL_SHA, f'Unexpected DLL SHA-256: {dll_sha}'
+    assert dll_sha in EXPECTED_DLL_SHAS, f'Unexpected DLL SHA-256: {dll_sha}'
 
     # Add DLL directory so any sibling VC++/Airoha runtime DLLs resolve cleanly
     import os
