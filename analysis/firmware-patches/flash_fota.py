@@ -104,11 +104,11 @@ PROFILES = {
         'target_dev_type': TARGET_LOCAL,
         'expected_pkg_type': 'DONGLE',
         'agent_path': PATCH_OUT / 'VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin',
-        'agent_sha256': 'fd37d2a77c0e5888d6413d93b0a7be9b94aa08becbc57c315f6f22ac9004a612',
+        'agent_sha256': '588b3452aee47a1cb7d56dab82d960d756031e07d6a99e11897606e410b18ea8',
         'partner_path': None,
         'partner_sha256': None,
         'fota_partition_size': 0x195000,
-        'description': 'Patched TX CM4 (fixes Mode B reconnect-before-stop race at 0x0811A80A + Mode C silence-sleep deadlock at 0x0811A2FE)',
+        'description': 'Patched TX CM4 (fixes Mode B reconnect-before-stop race + Mode C silence-sleep deadlock + Mode D dual-CIS half-disconnect deadlock)',
     },
     'tx-stock': {
         'target_chip': 'tx',

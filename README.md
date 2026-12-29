@@ -1,6 +1,6 @@
 # Fixing Turtle Beach Stealth 700PC Gen 3 Intermittent Audio Dropouts (Firmware Reverse Engineering & Binary Patches)
 
-> **TL;DR:** The infamous Stealth 700PC Gen 3 "PC audio goes permanently silent while Windows keeps playing" bug is caused by **three firmware bugs** inside shipped firmware `6.163.1646.0`—**two on the USB transmitter (`AB1565`)** (Mode B reconnect-before-stop race + **Mode C DSP silence-sleep deadlock**, added in `v1.3.0`) and **one on the headset main processor (`AB1568`)** (Mode A skipped unmute race). Neither Windows reinstalls, driver swaps, USB power settings, nor warranty replacements fix them because all three live inside the shipped firmware (`6.163.1646.0`).
+> **TL;DR:** The infamous Stealth 700PC Gen 3 "PC audio goes permanently silent while Windows keeps playing" bug is caused by **four firmware bugs** inside shipped firmware `6.163.1646.0`—**three on the USB transmitter (`AB1565`)** (Mode B reconnect-before-stop race + Mode C DSP silence-sleep deadlock + **Mode D dual-CIS half-disconnect deadlock**, added in `v1.4.0`) and **one on the headset main processor (`AB1568`)** (Mode A skipped unmute race). Neither Windows reinstalls, driver swaps, USB power settings, nor warranty replacements fix them because all four live inside the shipped firmware (`6.163.1646.0`).
 >
 > This repository documents the complete reverse-engineering investigation and provides **open-source, SHA-256-pinned Python tooling** to:
 > 1. Take a strictly read-only backup of your dongle & headset NOR flash + calibration/pairing partitions (`NVDM1`/`NVDM2`).
@@ -25,10 +25,11 @@
 
 1. [The Symptom & Why Normal Fixes Fail](#1-the-symptom--why-normal-fixes-fail)
 2. [Hardware & Firmware Architecture](#2-hardware--firmware-architecture)
-3. [Root Cause Deep-Dive: Three Failure Modes](#3-root-cause-deep-dive-three-failure-modes)
+3. [Root Cause Deep-Dive: Four Failure Modes](#3-root-cause-deep-dive-four-failure-modes)
    - [Trigger: Mid-Playback Wireless Link Rebuild & DSP Silence Sleep](#trigger-mid-playback-wireless-link-rebuild--dsp-silence-sleep)
    - [Mode B: Transmitter Restart Race (`tx_cm4.bin`)](#mode-b-transmitter-restart-race-tx_cm4bin)
-   - [Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, New in v1.3.0)](#mode-c-transmitter-silence-sleep-deadlock-tx_cm4bin-new-in-v130)
+   - [Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, v1.3.0)](#mode-c-transmitter-silence-sleep-deadlock-tx_cm4bin-v130)
+   - [Mode D: Transmitter Dual-CIS Half-Disconnect Deadlock (`tx_cm4.bin`, New in v1.4.0)](#mode-d-transmitter-dual-cis-half-disconnect-deadlock-tx_cm4bin-new-in-v140)
    - [Mode A: Headset Skipped Unmute Race (`rx_master_cm4.bin`)](#mode-a-headset-skipped-unmute-race-rx_master_cm4bin)
    - [Why Voice Prompts Still Play During Silence (DSP0 Architecture)](#why-voice-prompts-still-play-during-silence-dsp0-architecture)
 4. [Binary Patches (Exact Assembly)](#4-binary-patches-exact-assembly)
@@ -71,19 +72,20 @@ Inspecting Swarm II's cached update packages (`C:\Program Files\Turtle Beach Swa
 
 ---
 
-## 3. Root Cause Deep-Dive: Three Failure Modes
+## 3. Root Cause Deep-Dive: Four Failure Modes
 
 ### Trigger: Mid-Playback Wireless Link Rebuild & DSP Silence Sleep
 
-Modes A and B occur immediately after an unsolicited transmitter/headset ULL link rebuild (`RACE 0x2CB1` peer remove/add + `RACE 0x2C80` state transition + Swarm II `UP TX 410` / `Inf` refresh) while Windows keeps the USB playback stream open. **Mode C** (caught live on silicon in `v1.3.0` even with Mode A and Mode B already patched!) occurs **without any disconnect/reconnect at all**, triggered by TX's own DSP silence-detection power-saving state machine.
+Modes A and B occur immediately after an unsolicited transmitter/headset ULL link rebuild (`RACE 0x2CB1` peer remove/add + `RACE 0x2C80` state transition + Swarm II `UP TX 410` / `Inf` refresh) while Windows keeps the USB playback stream open. **Mode C** (`v1.3.0`) occurs without any disconnect/reconnect at all, triggered by TX's own DSP silence-detection state machine. **Mode D** (caught live on silicon in `v1.4.0` even with Modes A, B, and C active!) occurs when one of the two ULL2.0 dual-CIS radio streams drops and the controller rejects TX's teardown command for the second CIS.
 
-Swarm II's `BT/320` log key (`TxLinkQuality`, emitted every ~10 s only when the headset receives no wireless audio) plus live TX/RX RAM separates dropouts into three distinct failure modes:
+Swarm II's `BT/320` log key (`TxLinkQuality`, emitted every ~10 s only when the headset receives no wireless audio) plus live TX/RX RAM separates dropouts into four distinct failure modes:
 
 | Failure Mode | Transmitter Over the Air | Swarm `BT/320` During Playback | Observed Workaround Before Patching | Root Cause Processor |
 | --- | --- | --- | --- | --- |
 | **Mode A (Headset silent)** | Still transmitting | Absent | EQ toggle sometimes recovers; restarting stream recovers | **Headset `rx_master` (`AB1568`)** |
 | **Mode B (Transmitter wedged on reconnect)** | Stopped transmitting (`handle=-1, flags=0x4`) | Every ~10 s | EQ toggle **fails**; switching Windows output recovers | **USB TX dongle (`AB1565`)** |
 | **Mode C (Transmitter stuck in silence-sleep)** | Air CIS torn down (`is_silence_mode=1`, `app_active=1`, no `UP TX 410`) | Every ~10 s | EQ toggle **fails**; switching Windows output / format restart recovers | **USB TX dongle (`AB1565`)** |
+| **Mode D (Dual-CIS half-disconnect deadlock)** | Slot 0 dead (`lower_state=0`), Slot 1 wedged (`lower_state=6`, `disconnect_mask=0x02`) | Every ~10 s | EQ toggle **and** format restart **both fail**; only USB replug recovers | **USB TX dongle (`AB1565`)** |
 
 ---
 
@@ -101,13 +103,27 @@ When the wireless link drops briefly and reconnects before the TX dongle's async
 
 ---
 
-### Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, New in v1.3.0)
+### Mode C: Transmitter Silence-Sleep Deadlock (`tx_cm4.bin`, v1.3.0)
 
 Caught live on silicon while **both** Mode A and Mode B patches were active (zero `UP TX 410` disconnect events in Swarm II's log, Windows actively playing audio at `peak = 0.2830`):
 
 1. **DSP silence-sleep entry (`0x0811A980` → `0x0811A8BC(1, 1)`):** After 4 seconds of silence/low-level audio while Windows keeps the USB interface open, TX's DSP silence detector fires `is_silence = 1`. CM4 sets global `is_silence_mode` (`[0x1422BEF0 + 0xE5]` = `0x1422BFD5`) = `1`, clears `active_audio_mask` (`0x1422BFD4`) = `0`, stops Stream 1, and tears down the wireless ULL2 air CIS (`tx_ull_stream = 0`, `channel = 4`, `rx_ull_stream = 0`, `channel = 4`, `radio0 = 0xFFFF0406`).
 2. **Silence-monitor reopen (`0x0811AB78` → `0x0811A3B4` → `0x0811AE34`):** TX immediately reopens USB Stream 1 in silence-monitor-only mode (`open_param + 0xD8 = 1` at `0x0811A452`). When start completes (`0x0811AE34`), **`0x0811AE7A` sees `is_silence_mode == 1` and intentionally skips `notify_ull_cb(0)`** (leaving the wireless air CIS **dead**), while `0x0811A1AC` sets **`app_active = 1`** and **`in_silence_sleep = 1`** (`0x1422BF3C`).
 3. **Permanent deadlock:** If non-silent audio resumes during the reopen window (or DSP never emits a fresh `1 → 0` transition), CM4 waits forever for a wakeup callback that never comes. Because `app_active` is already `1`, continuous Windows playback never triggers a new USB-start event — leaving the headset silent until you force Windows to close and reopen the USB audio interface (`Restart headset stream.cmd`).
+
+---
+
+### Mode D: Transmitter Dual-CIS Half-Disconnect Deadlock (`tx_cm4.bin`, New in v1.4.0)
+
+Caught live on silicon while Modes A, B, and C were all installed and verified intact:
+
+1. **Dual-CIS split:** The Stealth 700PC Gen 3 runs in ULL2.0 dual-CIS mode (`submode = 1`, two CIS streams per ACL link: `CIS 1 = 0x0401` and `CIS 2 = 0x0402`).
+2. **Cascading teardown (`0x08111FAC` → `0x0811210C` → `0x08110824`):** When `CIS 1` (`0x0401`) drops with supervision timeout (`reason = 0x08`), TX cleans up slot 0 (`lower_state = 0`, `link = 0xFFFF`), calls `disconnect_single_cis(0x0402)` (`0x08110824`) which sets **`tx_radio1.lower_state = 6` (`DISCONNECTING`)** and **`disconnect_mask` (`0x1422BC03`) `|= 0x02`**, sends vendor HCI `0xFE07` (`HCI_ULL_DISCONNECT_AIR_CIS`), and suppresses notifying the upper layer while `disconnect_mask != 0` (`0x081120F8`).
+3. **Dropped error cleanup (`0x081126C2` & `0x081108C2`):** When TX's Bluetooth controller rejects `0xFE07` with `status != 0` (e.g. `0x0C Command Disallowed` or `0x02 Unknown Connection Identifier`), `case 12` (`0x081126C2`) clears the `op = 0` lock and logs an error **but never restores `lower_state = 6` and never clears `disconnect_mask = 0x02`** (and the synchronous error path at `0x081108C2` also forgets to clear `disconnect_mask`).
+4. **Irreversible deadlock:** Once stuck in `lower_state = 6` + `disconnect_mask = 0x02`:
+   - `disconnect_single_cis` (`0x0811085E`) returns `0` (no-op) whenever `lower_state == 6`, and `activate_cis` (`0x08110C60`) rejects `lower_state == 6`.
+   - TX stays frozen at `channel = 7, stream = 3` while `rx_master` sits forever at `channel = 6, stream = 2`, `AFE DL1` frozen at `0xC0002000`.
+   - Even restarting the Windows audio stream (`24-bit <-> 16-bit`) cannot clear `lower_state = 6` — only unplugging the USB dongle resets TX RAM.
 
 ---
 
@@ -144,16 +160,18 @@ Disassembling `rx_master` Section 0 (Xtensa HiFi Mini DSP0 at `0x08013000`) expl
 
 Both patches are minimal, position-exact Thumb-2 detours placed inside verified trailing `0xFF` padding at the end of each CM4 section (leaving every existing function offset, NVkey layout, and immutable flash identity word untouched).
 
-### Patch 1 — TX Mode B + Mode C Fix (`tx_cm4.bin`, 50-byte cave + 2-byte branch)
+### Patch 1 — TX Mode B + Mode C + Mode D Fix (`tx_cm4.bin`)
 - **Mode B hook site:** `0x0811A80A` inside `0x0811A770`
   - Original: `ff f7 67 f9` (`bl #0x08119adc` — sets `flags |= 4` unconditionally)
-  - Patched: `db f0 79 f8` (`bl #0x081f5900`)
-- **Mode B code cave (`0x081F5900`, inside 2,000-byte blank `0xFF` tail):**
-  If `stream->handle` (`[r5, #8]`) is `-1`, re-initialize the handle via `0x0811A3B4` using live submode/config queries (`0x08117C44`, `0x08117F28`). Only set `flags |= 4` (`0x08119ADC`) if `handle != -1` afterward—preventing both the stall and any stuck `STARTING` flag if init fails.
+  - Patched: `db f0 79 f8` (`bl #0x081f5900`, 50-byte cave)
+  - If `stream->handle` (`[r5, #8]`) is `-1`, re-initialize the handle via `0x0811A3B4` using live submode/config queries (`0x08117C44`, `0x08117F28`). Only set `flags |= 4` (`0x08119ADC`) if `handle != -1` afterward—preventing both the stall and any stuck `STARTING` flag if init fails.
 - **Mode C patch site (`0x0811A2FE` inside `0x0811A1AC`, USB Stream 0 & Stream 1 start-complete handler):**
   - Original: `92 d1` (`bne #0x0811a226`)
   - Patched: `92 e7` (`b #0x0811a226`)
-  - Skips registering TX's DSP silence-sleep detector (`0x080FCCF8`), keeping `stream[+0x1B] = 0`, `stream[+0x1C] = 0`, and `is_silence_mode (+0xE5) = 0`. Normal Windows USB idle teardown (`SetInterface alt=0` → `0x08115D70` → `0x0811A074` → `0x08113E60`) still tears down the wireless air CIS cleanly when playback stops; if an app holds WASAPI open sending silence, TX keeps the air CIS warm (`channel = 7`) instead of tearing it down after 4 s (eliminating Mode C deadlocks and wake-up clipping).
+  - Skips registering TX's DSP silence-sleep detector (`0x080FCCF8`), keeping `stream[+0x1B] = 0`, `stream[+0x1C] = 0`, and `is_silence_mode (+0xE5) = 0`. Normal Windows USB idle teardown (`SetInterface alt=0` → `0x08115D70` → `0x0811A074` → `0x08113E60`) still tears down the wireless air CIS cleanly when playback stops; if an app holds WASAPI open sending silence, TX keeps the air CIS warm (`channel = 7`) instead of tearing it down after 4 s.
+- **Mode D hook sites (`0x081108CE → 0x081F5940` 32 B cave + `0x081126D0 → 0x081F5960` 236 B cave):**
+  - Sync error (`0x081108CE`): clears `disconnect_mask` bit `(1 << slot)` at `0x1422BC03` before `clear_pending_op(0)`.
+  - Async `0xFE07` command-complete (`0x081126D0`): on `status == 0`, resets the bounded retry counter (`0x14202945`) and behaves identically to stock. On `status == 0x02` (Unknown Connection ID), clears `disconnect_mask` + resets the slot (`lower_state = 0`, `link = 0xFFFF`) and emits `AIR_CIS_REMOVED` (`reason = 0x16`) once all CISes are down. On transient rejection (e.g. `0x0C` Command Disallowed), clears `disconnect_mask`, restores `lower_state = 3`, and performs up to 2 bounded retries via the existing `op=0` queue—never looping infinitely and never leaving the slot wedged at `lower_state = 6`.
 
 ```asm
 0x081f5900: push    {r4, r7, lr}
@@ -524,9 +542,9 @@ python -B analysis\firmware-patches\test_volume_and_swarm_fixes.py
 | Stock RX_s FOTA (`VTB_2264_THUNDERBIRD_RX_s_fota_package_v6_163_1646.bin`) | 1,145,700 B | `1e69a5b721edd60e37857d520068875e26621f8fe40afca45bb4e44c5666c67a` |
 | Stock TX CM4 section (`0x080B1000`) | 1,331,200 B | `654137a655e2fbbdc438b882453d3fc3faa7ecf9e0ece26362998458ceda0781` |
 | Stock RX_m CM4 section (`0x08133000`) | 1,544,192 B | `f65d39769a6fa3335a87523826b6ae29cda111f8525bc2d4d13232d8ae421e96` |
-| Patched TX CM4 section (`tx_cm4_patched.bin`, Mode B + Mode C) | 1,331,200 B | `06cae3cf303e43e91bb036ae6aa8a2257c5184ee3cbbe7f5d9d7c73e384def98` |
+| Patched TX CM4 section (`tx_cm4_patched.bin`, Mode B + Mode C + Mode D) | 1,331,200 B | `4bea5611bcaf906c6edd769dde73d973fed135b47fe922a7b75e49e019fa4265` |
 | Patched RX_m CM4 section (`rx_master_cm4_patched.bin`, Mode A) | 1,544,192 B | `7305d4ec4475538f4734eca810e4b3b13927acdb100f38a2889faa6e2f8eeb17` |
-| Patched TX FOTA (`VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin`, Mode B + Mode C) | 1,153,009 B | `fd37d2a77c0e5888d6413d93b0a7be9b94aa08becbc57c315f6f22ac9004a612` |
+| Patched TX FOTA (`VTB_2262_THUNDERBIRD_TX_fota_patched_v6_163_1646.bin`, Mode B + Mode C + Mode D) | 1,153,225 B | `588b3452aee47a1cb7d56dab82d960d756031e07d6a99e11897606e410b18ea8` |
 | Patched RX_m FOTA (`VTB_2264_THUNDERBIRD_RX_m_fota_patched_v6_163_1646.bin`, Mode A) | 1,643,234 B | `8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108` |
 | Swarm II `AirohaHidCoreLib.dll` (`1.0.0.67`) | 1,990,656 B | `7c69d61859f639dde55a4c0e480bce5b7cadb41ce0a31addf030868031488365` |
 | Swarm II `AirohaHidCoreLib.dll` (pre-`1.0.0.67`) | 1,990,656 B | `c6527d4e5c4632ed104c1a7f9e7d9ecfa2b57b2a31636409cafa93e20ddd751d` |

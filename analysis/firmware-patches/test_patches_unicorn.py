@@ -263,6 +263,141 @@ def run_tx_suite(tx_bytes, is_patched):
         assert 'silence_detect_start(id=0x47)' in vm_c.events, f'Stock TX did not register silence detect: {vm_c.events}'
         assert s1_1b == 1 and s0_1b == 1 and would_enter_sleep == 1, (s1_1b, s0_1b, would_enter_sleep)
 
+    # 5. Mode D TX dual-CIS half-disconnect deadlock (0x081108CE sync + 0x081126D0 async 0xFE07 cnf)
+    def make_mode_d_vm(fe07_ret=0):
+        vm = make_tx_vm(tx_bytes)
+        vm.fe07_calls = []
+        vm.upper_events = []
+        vm.fe07_ret = fe07_ret
+        # Dual-CIS submode=1, role=2 (TX), 2 active slots: 0x0401 (id=1) & 0x0402 (id=2) on link HANDLE
+        vm.put(0x1422BC3D, 1, 1)       # submode = 1 (dual-CIS)
+        vm.put(0x1422BBF4 + 0x00, 1, 1)
+        vm.put(0x1422BBF4 + 0x01, 2, 1)
+        vm.put(0x1422BBF4 + 0x02, 2, 1)
+        vm.put(0x1422BBF4 + 0x03, 2, 1)
+        vm.put(0x1422BBF4 + 0x0D, 2, 1) # role = 2 (TX)
+        vm.put(0x1422BBF4 + 0x0E, 0, 1) # creating_mask = 0
+        vm.put(0x1422BBF4 + 0x0F, 0, 1) # disconnect_mask = 0
+        vm.put(0x1422BBF4 + 0x18, 0, 4) # pending queue head = NULL
+        # Clear pending_op table (0..6) & retry counter at 0x14202945
+        for op_i in range(7):
+            vm.put(0x14202944 + op_i * 4, op_i, 4)
+        # Slot 0: 0x0401, link=HANDLE, id=1, lower_state=5, dir=1, role=1
+        vm.put(0x1422BC10, 0x0401, 2); vm.put(0x1422BC12, HANDLE, 2)
+        vm.put(0x1422BC14, 0x01010501, 4)
+        # Slot 1: 0x0402, link=HANDLE, id=2, lower_state=5, dir=1, role=0
+        vm.put(0x1422BC18, 0x0402, 2); vm.put(0x1422BC1A, HANDLE, 2)
+        vm.put(0x1422BC1C, 0x00010502, 4)
+        # Slots 2..3 empty
+        vm.put(0x1422BC20, 0xFFFFFFFF, 4); vm.put(0x1422BC24, 0, 4)
+        vm.put(0x1422BC28, 0xFFFFFFFF, 4); vm.put(0x1422BC2C, 0, 4)
+
+        def stub_fe07(m):
+            p = m.reg_read(R0)
+            h = vm.get(p, 2)
+            reason = vm.get(p + 2, 1)
+            vm.fe07_calls.append((h, reason))
+            return vm.fe07_ret
+        vm.stubs[0x081A6D60] = stub_fe07
+
+        def stub_upper_cb(m):
+            ev = m.reg_read(R0)
+            p = m.reg_read(R1)
+            st = vm.get(p, 4) if p else None
+            lh = vm.get(p + 4, 2) if p else None
+            rs = vm.get(p + 6, 1) if p else None
+            vm.upper_events.append((ev, st, lh, rs))
+            return 0
+        # Register stub at 0x081152B4 (called via 0x081105D8 -> [0x1422BC08])
+        vm.put(0x1422BC08, 0x081152B5, 4)
+        vm.stubs[0x081152B4] = stub_upper_cb
+        return vm
+
+    def send_cis_disc_ind(vm, cis_handle, reason):
+        buf = vm.malloc(8)
+        vm.put(buf + 0, 0, 1)          # status = 0
+        vm.put(buf + 1, cis_handle, 2) # air_cis_handle
+        vm.put(buf + 3, reason, 1)     # reason
+        vm.run(0x08111B20, r0=0x78000003, r1=0, r2=buf)
+
+    # 5A. Healthy disconnect_cnf (status == 0): must match stock & reset retry counter
+    vm_d_ok = make_mode_d_vm()
+    vm_d_ok.put(0x14202945, 2, 1)  # pre-seed stale retry count
+    assert vm_d_ok.run(0x08110824, r0=0x0402) == 0
+    assert vm_d_ok.fe07_calls == [(0x0402, 0x16)]
+    vm_d_ok.run(0x08111B20, r0=0x7800000D, r1=0, r2=0)
+    assert vm_d_ok.get(0x1422BC1D) == 6 and vm_d_ok.get(0x1422BC03) == 0x02
+    assert vm_d_ok.get(0x14202946, 2) == 0  # op=0 cleared
+    if is_patched:
+        assert vm_d_ok.get(0x14202945) == 0  # retry_cnt reset on success
+
+    # 5B. Sync error in 0x08110824 (0x081A6D60 returns 0x03FFFFF1): disconnect_mask must be cleared
+    vm_d_sync = make_mode_d_vm(fe07_ret=0x03FFFFF1)
+    assert vm_d_sync.run(0x08110824, r0=0x0402) == 0x03FFFFF1
+    sync_mask = vm_d_sync.get(0x1422BC03)
+    sync_state = vm_d_sync.get(0x1422BC1D)
+    assert sync_state == 5
+    if is_patched:
+        assert sync_mask == 0, f'Patched sync error leaked disconnect_mask={sync_mask:#x}'
+    else:
+        assert sync_mask == 0x02, f'Expected stock sync leak 0x02, got {sync_mask:#x}'
+
+    # 5C. Live Mode D repro: 0x0401 times out (reason=0x08) -> TX sends 0xFE07(0x0402) -> controller rejects 0x0C -> retry succeeds!
+    vm_d_repro = make_mode_d_vm()
+    send_cis_disc_ind(vm_d_repro, 0x0401, 0x08)
+    assert vm_d_repro.get(0x1422BC15) == 0 and vm_d_repro.get(0x1422BC1D) == 6
+    assert vm_d_repro.get(0x1422BC03) == 0x02 and vm_d_repro.fe07_calls == [(0x0402, 0x16)]
+    assert vm_d_repro.upper_events == []  # suppressed while disconnect_mask != 0
+    # Controller rejects 0xFE07(0x0402) with 0x0C (Command Disallowed)
+    vm_d_repro.run(0x08111B20, r0=0x7800000D, r1=0x0C, r2=0)
+    if is_patched:
+        # Automatically retried 0xFE07(0x0402)!
+        assert vm_d_repro.fe07_calls == [(0x0402, 0x16), (0x0402, 0x16)], f'Expected retry: {vm_d_repro.fe07_calls}'
+        assert vm_d_repro.get(0x14202945) == 1
+        # Retry accepted (status=0) -> controller sends CIS_DISCONNECTED(0x0402, 0x16)
+        vm_d_repro.run(0x08111B20, r0=0x7800000D, r1=0, r2=0)
+        assert vm_d_repro.get(0x14202945) == 0
+        send_cis_disc_ind(vm_d_repro, 0x0402, 0x16)
+        assert vm_d_repro.get(0x1422BC1D) == 0 and vm_d_repro.get(0x1422BC03) == 0
+        assert vm_d_repro.upper_events == [(1, 0, HANDLE, 0x16)], f'Expected AIR_CIS_REMOVED: {vm_d_repro.upper_events}'
+    else:
+        # Stock permanently wedges at lower_state=6, disconnect_mask=0x02; even disconnect_all_cis is a no-op!
+        assert vm_d_repro.fe07_calls == [(0x0402, 0x16)]
+        assert vm_d_repro.get(0x1422BC1D) == 6 and vm_d_repro.get(0x1422BC03) == 0x02
+        vm_d_repro.run(0x0811181C, r0=HANDLE)  # disconnect_all_cis -> NO-OP on stock!
+        assert vm_d_repro.fe07_calls == [(0x0402, 0x16)]
+
+    # 5D. Bounded retry cap (3x 0x0C): never loops infinitely AND leaves slot un-wedged for later teardown
+    vm_d_cap = make_mode_d_vm()
+    send_cis_disc_ind(vm_d_cap, 0x0401, 0x08)
+    for _ in range(3):
+        vm_d_cap.run(0x08111B20, r0=0x7800000D, r1=0x0C, r2=0)
+    cap_fe07_count = len(vm_d_cap.fe07_calls)
+    cap_state = vm_d_cap.get(0x1422BC1D)
+    cap_mask = vm_d_cap.get(0x1422BC03)
+    if is_patched:
+        # Initial + 2 retries = 3 total calls, then stops; slot restored to 3, mask cleared to 0!
+        assert cap_fe07_count == 3, f'Expected 3 total calls (1+2 retries), got {cap_fe07_count}'
+        assert cap_state == 3 and cap_mask == 0 and vm_d_cap.get(0x14202945) == 0
+        # Subsequent disconnect_all_cis(HANDLE) succeeds in sending a fresh 0xFE07!
+        vm_d_cap.run(0x0811181C, r0=HANDLE)
+        assert len(vm_d_cap.fe07_calls) == 4
+    else:
+        assert cap_fe07_count == 1 and cap_state == 6 and cap_mask == 0x02
+
+    # 5E. status == 0x02 (Unknown Connection ID): controller already dropped 0x0402 -> immediate cleanup + upper notify
+    vm_d_unk = make_mode_d_vm()
+    send_cis_disc_ind(vm_d_unk, 0x0401, 0x08)
+    vm_d_unk.run(0x08111B20, r0=0x7800000D, r1=0x02, r2=0)
+    unk_state = vm_d_unk.get(0x1422BC1D)
+    unk_mask = vm_d_unk.get(0x1422BC03)
+    unk_link = vm_d_unk.get(0x1422BC1A, 2)
+    if is_patched:
+        assert unk_state == 0 and unk_mask == 0 and unk_link == 0xFFFF
+        assert vm_d_unk.upper_events == [(1, 0, HANDLE, 0x16)], f'Expected AIR_CIS_REMOVED on 0x02: {vm_d_unk.upper_events}'
+    else:
+        assert unk_state == 6 and unk_mask == 0x02 and vm_d_unk.upper_events == []
+
     return dict(
         healthy_control=dict(state=ok_state, started=True, events=vm_ok.events),
         mode_b_race=dict(state=race_state, started=race_started, events=vm_race.events),
@@ -273,6 +408,16 @@ def run_tx_suite(tx_bytes, is_patched):
             s0_silence_detect_enabled=s0_1b,
             would_enter_sleep=would_enter_sleep,
             events=vm_c.events,
+        ),
+        mode_d_half_disconnect=dict(
+            sync_err_mask=hex(sync_mask),
+            repro_fe07_calls=len(vm_d_repro.fe07_calls),
+            repro_upper_events=vm_d_repro.upper_events,
+            cap_fe07_calls=cap_fe07_count,
+            cap_final_state=cap_state,
+            cap_final_mask=hex(cap_mask),
+            unknown_conn_state=unk_state,
+            unknown_conn_upper_events=vm_d_unk.upper_events,
         ),
     )
 

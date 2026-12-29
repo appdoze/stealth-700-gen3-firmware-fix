@@ -16,7 +16,9 @@ OUT_DIR = Path(__file__).resolve().parent / 'out'
 
 TX_BASE = 0x080B1000
 TX_ORIG_SHA = '654137a655e2fbbdc438b882453d3fc3faa7ecf9e0ece26362998458ceda0781'
-TX_CAVE_ADDR = 0x081F5900  # Inside verified 2,000-byte trailing 0xFF padding (0x081F5830..0x081F6000)
+TX_CAVE_ADDR = 0x081F5900            # Mode B cave inside trailing 0xFF padding (0x081F5830..0x081F6000)
+TX_CAVE_MODE_D_SYNC = 0x081F5940     # Mode D sync-error disconnect_mask fix cave (hooked from 0x081108CE)
+TX_CAVE_MODE_D_CNF = 0x081F5960      # Mode D async 0xFE07 error recovery cave (hooked from 0x081126D0)
 
 RX_BASE = 0x08133000
 RX_ORIG_SHA = 'f65d39769a6fa3335a87523826b6ae29cda111f8525bc2d4d13232d8ae421e96'
@@ -52,12 +54,31 @@ def t32(hw1, hw2):
 
 
 def thumb_b_cond(pc, target, cond):
-    """Encode 16-bit Thumb B<cond> (T1 encoding). cond: 0=EQ, 1=NE."""
+    """Encode 16-bit Thumb B<cond> (T1 encoding). cond: 0=EQ, 1=NE, 2=CS/HS, 8=HI."""
     delta = target - (pc + 4)
     if not (-256 <= delta <= 254) or (delta & 1):
         raise ValueError(f'B<cond> out of range: pc={pc:#x} target={target:#x} delta={delta}')
     imm8 = (delta >> 1) & 0xFF
     return t16(0xD000 | (cond << 8) | imm8)
+
+
+def thumb_b(pc, target):
+    """Encode 16-bit Thumb unconditional B (T2 encoding)."""
+    delta = target - (pc + 4)
+    if not (-2048 <= delta <= 2046) or (delta & 1):
+        raise ValueError(f'B out of range: pc={pc:#x} target={target:#x} delta={delta}')
+    imm11 = (delta >> 1) & 0x7FF
+    return t16(0xE000 | imm11)
+
+
+def thumb_ldr_lit(pc, rt, target):
+    """Encode 16-bit Thumb LDR Rt, [PC, #imm8*4] (T1 encoding)."""
+    assert 0 <= rt <= 7 and (target & 3) == 0
+    base = (pc + 4) & ~3
+    delta = target - base
+    if not (0 <= delta <= 1020) or (delta & 3):
+        raise ValueError(f'LDR literal out of range: pc={pc:#x} target={target:#x} delta={delta}')
+    return t16(0x4800 | (rt << 8) | (delta >> 2))
 
 
 def disasm_bytes(data, base):
@@ -126,6 +147,179 @@ def assemble_tx_cave(cave_addr):
     assert cave_addr + len(code) == done_no_flag
     code += t16(0xBD90)                                   # +0x30 pop {r4, r7, pc}
     return bytes(code)
+
+
+def assemble_tx_mode_d_sync(cave_addr):
+    """Assemble TX Mode D sync-error fix at cave_addr.
+
+    Hooked from 0x081108CE (replacing `bl 0x081104e8` in 0x08110824 disconnect_single_cis).
+    When bt_gap_le_disconnect_cis (0x081A6D60) fails synchronously, stock restores lower_state
+    and clears op=0, but forgets to clear disconnect_mask bit (1 << r5) at [0x1422BBF4 + 0x0F].
+    Live regs on entry: r0=r6=0, r4=err, r5=slot (0..3), r7=old_lower_state.
+    """
+    assert (cave_addr & 3) == 0
+    # Code length: 2 + 2 + 2 + 4 + 2 + 4 + 2 + 2 + 4 + 2 = 26 bytes -> pad 2 bytes -> literal at +0x1C (28)
+    lit_radio = cave_addr + 0x1C
+    code = bytearray()
+    code += t16(0xB50F)                                   # +0x00 push {r0, r1, r2, r3, lr}
+    code += thumb_ldr_lit(cave_addr + len(code), 1, lit_radio)  # +0x02 ldr r1, =0x1422BBF4
+    code += t16(0x2301)                                   # +0x04 movs r3, #1
+    code += t32(0xFA03, 0xF205)                           # +0x06 lsl.w r2, r3, r5
+    code += t16(0x7BCB)                                   # +0x0A ldrb r3, [r1, #0xf]
+    code += t32(0xEA23, 0x0302)                           # +0x0C bic.w r3, r3, r2
+    code += t16(0x73CB)                                   # +0x10 strb r3, [r1, #0xf]
+    code += t16(0x2000)                                   # +0x12 movs r0, #0
+    code += thumb_bl(cave_addr + len(code), 0x081104E8)   # +0x14 bl 0x081104e8 (clear_pending_op(0))
+    code += t16(0xBD0F)                                   # +0x18 pop {r0, r1, r2, r3, pc}
+    code += t16(0xBF00)                                   # +0x1A nop (align literal pool)
+    assert cave_addr + len(code) == lit_radio
+    code_end = len(code)
+    code += struct.pack('<I', 0x1422BBF4)                 # +0x1C .word 0x1422BBF4
+    return bytes(code), code_end
+
+
+def assemble_tx_mode_d_cnf(cave_addr):
+    """Assemble TX Mode D async 0xFE07 error-recovery cave at cave_addr.
+
+    Hooked from 0x081126D0 (replacing `bl 0x081104e8` in 0x081126C2 case 12 disconnect_cnf).
+    Live regs on entry: r0=0, r4=HCI status (0=accepted, !=0=rejected).
+    Uses unused struct padding byte 0x14202945 ([0x14202944+1]) as bounded retry counter (max 2).
+    """
+    assert (cave_addr & 3) == 0
+
+    def build_pass(labels):
+        code = bytearray()
+        pos = {}
+        def here():
+            return cave_addr + len(code)
+        def lbl(name):
+            return labels.get(name, (here() + 7) & ~3)
+
+        code += t16(0xB5F0)                               # push {r4, r5, r6, r7, lr}
+        code += t16(0xB083)                               # sub sp, sp, #12
+        code += thumb_ldr_lit(here(), 7, lbl('lit_pend')) # ldr r7, =0x14202944
+        code += t16(0x2C00)                               # cmp r4, #0
+        code += thumb_b_cond(here(), lbl('cnf_fail'), 1)  # bne cnf_fail
+
+        # Fast path (status == 0): reset retry counter & clear op=0
+        code += t16(0x2300)                               # movs r3, #0
+        code += t16(0x707B)                               # strb r3, [r7, #1]
+        code += t16(0x2000)                               # movs r0, #0
+        code += thumb_bl(here(), 0x081104E8)              # bl clear_pending_op(0)
+        code += thumb_b(here(), lbl('cnf_done'))          # b cnf_done
+
+        pos['cnf_fail'] = here()
+        code += t16(0x2000)                               # movs r0, #0
+        code += thumb_bl(here(), 0x081104C0)              # bl get_pending_op(0) -> air_cis_handle
+        code += t16(0x4606)                               # mov r6, r0
+        code += t16(0x2000)                               # movs r0, #0
+        code += thumb_bl(here(), 0x081104E8)              # bl clear_pending_op(0)
+        code += t16(0x2E00)                               # cmp r6, #0
+        code += thumb_b_cond(here(), lbl('cnf_done'), 0)  # beq cnf_done
+        code += t16(0x4630)                               # mov r0, r6
+        code += thumb_bl(here(), 0x081105A4)              # bl find_slot_by_cis(handle)
+        code += t16(0x4605)                               # mov r5, r0
+        code += t16(0x2D03)                               # cmp r5, #3
+        code += thumb_b_cond(here(), lbl('cnf_done'), 8)  # bhi cnf_done
+        code += t16(0x4628)                               # mov r0, r5
+        code += thumb_bl(here(), 0x081107F8)              # bl get_lower_state(slot)
+        code += t16(0x2806)                               # cmp r0, #6 (DISCONNECTING)
+        code += thumb_b_cond(here(), lbl('cnf_done'), 1)  # bne cnf_done
+
+        # Clear disconnect_mask bit (1 << slot)
+        code += thumb_ldr_lit(here(), 1, lbl('lit_radio'))# ldr r1, =0x1422BBF4
+        code += t16(0x2301)                               # movs r3, #1
+        code += t32(0xFA03, 0xF205)                       # lsl.w r2, r3, r5
+        code += t16(0x7BCB)                               # ldrb r3, [r1, #0xf]
+        code += t32(0xEA23, 0x0302)                       # bic.w r3, r3, r2
+        code += t16(0x73CB)                               # strb r3, [r1, #0xf]
+
+        # Branch: status == 0x02 (Unknown Connection ID) vs transient error (e.g. 0x0C)
+        code += t16(0x2C02)                               # cmp r4, #2
+        code += thumb_b_cond(here(), lbl('cnf_transient'), 1)  # bne cnf_transient
+
+        # Case A (status == 0x02): CIS already gone on controller -> clean up slot
+        code += t16(0x2300)                               # movs r3, #0
+        code += t16(0x707B)                               # strb r3, [r7, #1] (reset retry_cnt)
+        code += t16(0x4628)                               # mov r0, r5
+        code += thumb_bl(here(), 0x0811090C)              # bl get_link_handle(slot)
+        code += t16(0x4604)                               # mov r4, r0 (saved link_handle)
+        code += t16(0x4628)                               # mov r0, r5
+        code += t16(0x2100)                               # movs r1, #0
+        code += thumb_bl(here(), 0x081109E8)              # bl set_dir(slot, 0)
+        code += t16(0x4628)                               # mov r0, r5
+        code += t16(0x2100)                               # movs r1, #0
+        code += thumb_bl(here(), 0x081109B0)              # bl set_role(slot, 0)
+        code += t16(0x4628)                               # mov r0, r5
+        code += t32(0xF64F, 0x71FF)                       # movw r1, #0xffff
+        code += thumb_bl(here(), 0x0811071C)              # bl set_link_handle(slot, 0xFFFF)
+        code += t16(0x4628)                               # mov r0, r5
+        code += t16(0x2100)                               # movs r1, #0
+        code += thumb_bl(here(), 0x081107B0)              # bl set_lower_state(slot, 0)
+        # If disconnect_mask == 0 AND count_connected_cis() == 0 AND link != 0xFFFF -> notify upper layer
+        code += thumb_ldr_lit(here(), 1, lbl('lit_radio'))# ldr r1, =0x1422BBF4
+        code += t16(0x7BCB)                               # ldrb r3, [r1, #0xf]
+        code += t16(0x2B00)                               # cmp r3, #0
+        code += thumb_b_cond(here(), lbl('cnf_done'), 1)  # bne cnf_done
+        code += thumb_bl(here(), 0x0811096C)              # bl count_connected_cis()
+        code += t16(0x2800)                               # cmp r0, #0
+        code += thumb_b_cond(here(), lbl('cnf_done'), 1)  # bne cnf_done
+        code += t32(0xF64F, 0x73FF)                       # movw r3, #0xffff
+        code += t16(0x429C)                               # cmp r4, r3
+        code += thumb_b_cond(here(), lbl('cnf_done'), 0)  # beq cnf_done
+        code += t16(0x2300)                               # movs r3, #0
+        code += t16(0x9300)                               # str r3, [sp, #0]  (status = 0)
+        code += t32(0xF8AD, 0x4004)                       # strh.w r4, [sp, #4] (link_handle)
+        code += t16(0x2316)                               # movs r3, #0x16 (Local Host Terminated)
+        code += t32(0xF88D, 0x3006)                       # strb.w r3, [sp, #6] (reason)
+        code += t16(0x2001)                               # movs r0, #1 (AIR_CIS_REMOVED)
+        code += t16(0x4669)                               # mov r1, sp
+        code += thumb_bl(here(), 0x081105D8)              # bl notify_upper(1, &evt)
+        code += thumb_b(here(), lbl('cnf_done'))          # b cnf_done
+
+        # Case B (transient controller rejection, e.g. 0x0C): restore lower_state=3 & bounded retry (max 2)
+        pos['cnf_transient'] = here()
+        code += t16(0x4628)                               # mov r0, r5
+        code += t16(0x2103)                               # movs r1, #3 (ESTABLISHED, un-wedged!)
+        code += thumb_bl(here(), 0x081107B0)              # bl set_lower_state(slot, 3)
+        code += t16(0x787B)                               # ldrb r3, [r7, #1] (retry_cnt)
+        code += t16(0x2B02)                               # cmp r3, #2
+        code += thumb_b_cond(here(), lbl('cnf_cap'), 2)   # bhs cnf_cap
+        code += t16(0x3301)                               # adds r3, #1
+        code += t16(0x707B)                               # strb r3, [r7, #1]
+        code += t16(0x2000)                               # movs r0, #0
+        code += thumb_bl(here(), 0x08110520)              # bl peek_pending_queue(0)
+        code += t16(0x2800)                               # cmp r0, #0
+        code += thumb_b_cond(here(), lbl('cnf_done'), 1)  # bne cnf_done (already queued)
+        code += t16(0x2000)                               # movs r0, #0
+        code += thumb_bl(here(), 0x08110654)              # bl enqueue_pending_op(0) -> node+4 or NULL
+        code += t16(0x2800)                               # cmp r0, #0
+        code += thumb_b_cond(here(), lbl('cnf_done'), 0)  # beq cnf_done
+        code += t16(0x8046)                               # strh r6, [r0, #2] (handle)
+        code += thumb_b(here(), lbl('cnf_done'))          # b cnf_done
+
+        pos['cnf_cap'] = here()
+        code += t16(0x2300)                               # movs r3, #0
+        code += t16(0x707B)                               # strb r3, [r7, #1] (reset retry_cnt)
+
+        pos['cnf_done'] = here()
+        code += t16(0xB003)                               # add sp, sp, #12
+        code += t16(0xBDF0)                               # pop {r4, r5, r6, r7, pc}
+
+        if len(code) & 3:
+            code += t16(0xBF00)                           # nop (align literal pool)
+        code_end = len(code)
+        pos['lit_pend'] = here()
+        code += struct.pack('<I', 0x14202944)
+        pos['lit_radio'] = here()
+        code += struct.pack('<I', 0x1422BBF4)
+        return bytes(code), code_end, pos
+
+    # Two-pass assembly to resolve forward branches & literal pool offsets
+    _, _, pos1 = build_pass({})
+    data, code_end, pos2 = build_pass(pos1)
+    assert pos1 == pos2, f'Label positions shifted between passes: {pos1} vs {pos2}'
+    return data, code_end
 
 
 def assemble_rx_cave(cave_addr):
@@ -226,6 +420,30 @@ def build():
     assert any('b ' in line and '#0x811a226' in line for line in tx_mode_c_disasm), f'Unexpected Mode C disasm: {tx_mode_c_disasm}'
     tx_patched[tx_mode_c_off : tx_mode_c_off + 2] = tx_mode_c_new
 
+    # Mode D fix: prevent permanent TX dual-CIS half-disconnect deadlock (lower_state=6 + disconnect_mask!=0)
+    # when HCI_ULL_DISCONNECT_AIR_CIS (0xFE07) fails synchronously (0x081108CE) or asynchronously (0x081126D0).
+    tx_mode_d_sync_hook = 0x081108CE
+    tx_mode_d_sync_off = tx_mode_d_sync_hook - TX_BASE
+    tx_mode_d_sync_orig = bytes(tx_patched[tx_mode_d_sync_off : tx_mode_d_sync_off + 4])
+    assert tx_mode_d_sync_orig == bytes.fromhex('fff70bfe'), f'Unexpected Mode D sync hook bytes: {tx_mode_d_sync_orig.hex()}'
+    tx_mode_d_sync_cave, tx_mode_d_sync_code_end = assemble_tx_mode_d_sync(TX_CAVE_MODE_D_SYNC)
+    tx_mode_d_sync_cave_off = TX_CAVE_MODE_D_SYNC - TX_BASE
+    assert all(b == 0xFF for b in tx_patched[tx_mode_d_sync_cave_off : tx_mode_d_sync_cave_off + len(tx_mode_d_sync_cave)]), 'Mode D sync cave not blank'
+    tx_mode_d_sync_new = thumb_bl(tx_mode_d_sync_hook, TX_CAVE_MODE_D_SYNC)
+    tx_patched[tx_mode_d_sync_off : tx_mode_d_sync_off + 4] = tx_mode_d_sync_new
+    tx_patched[tx_mode_d_sync_cave_off : tx_mode_d_sync_cave_off + len(tx_mode_d_sync_cave)] = tx_mode_d_sync_cave
+
+    tx_mode_d_cnf_hook = 0x081126D0
+    tx_mode_d_cnf_off = tx_mode_d_cnf_hook - TX_BASE
+    tx_mode_d_cnf_orig = bytes(tx_patched[tx_mode_d_cnf_off : tx_mode_d_cnf_off + 4])
+    assert tx_mode_d_cnf_orig == bytes.fromhex('fdf70aff'), f'Unexpected Mode D cnf hook bytes: {tx_mode_d_cnf_orig.hex()}'
+    tx_mode_d_cnf_cave, tx_mode_d_cnf_code_end = assemble_tx_mode_d_cnf(TX_CAVE_MODE_D_CNF)
+    tx_mode_d_cnf_cave_off = TX_CAVE_MODE_D_CNF - TX_BASE
+    assert all(b == 0xFF for b in tx_patched[tx_mode_d_cnf_cave_off : tx_mode_d_cnf_cave_off + len(tx_mode_d_cnf_cave) + 16]), 'Mode D cnf cave not blank'
+    tx_mode_d_cnf_new = thumb_bl(tx_mode_d_cnf_hook, TX_CAVE_MODE_D_CNF)
+    tx_patched[tx_mode_d_cnf_off : tx_mode_d_cnf_off + 4] = tx_mode_d_cnf_new
+    tx_patched[tx_mode_d_cnf_cave_off : tx_mode_d_cnf_cave_off + len(tx_mode_d_cnf_cave)] = tx_mode_d_cnf_cave
+
     tx_out = OUT_DIR / 'tx_cm4_patched.bin'
     tx_out.write_bytes(bytes(tx_patched))
 
@@ -250,7 +468,7 @@ def build():
         'firmware_version': '6.163.1646.0',
         'status': 'offline_unicorn_candidate_only_not_flashed',
         'tx_patch': {
-            'purpose': 'Fix Mode B TX reconnect-before-stop race (0x0811A80A -> 0x081F5900) + Mode C silence-sleep deadlock (0x0811A2FE: bne -> b 0x0811A226 skips DSP silence-sleep registration while preserving normal USB alt=0 teardown).',
+            'purpose': 'Fix Mode B TX reconnect-before-stop race (0x0811A80A -> 0x081F5900) + Mode C silence-sleep deadlock (0x0811A2FE: bne -> b 0x0811A226) + Mode D dual-CIS half-disconnect deadlock (0x081108CE -> 0x081F5940 sync mask fix, 0x081126D0 -> 0x081F5960 async 0xFE07 error recovery).',
             'original_sha256': TX_ORIG_SHA,
             'patched_sha256': hashlib.sha256(tx_patched).hexdigest(),
             'hook_addr': hex(tx_hook_addr),
@@ -263,6 +481,20 @@ def build():
             'mode_c_orig_disasm': disasm_bytes(tx_mode_c_orig, tx_mode_c_addr),
             'mode_c_new_hex': tx_mode_c_new.hex(),
             'mode_c_new_disasm': tx_mode_c_disasm,
+            'mode_d_sync_hook_addr': hex(tx_mode_d_sync_hook),
+            'mode_d_sync_orig_hex': tx_mode_d_sync_orig.hex(),
+            'mode_d_sync_new_hex': tx_mode_d_sync_new.hex(),
+            'mode_d_sync_new_disasm': disasm_bytes(tx_mode_d_sync_new, tx_mode_d_sync_hook),
+            'mode_d_sync_cave_addr': hex(TX_CAVE_MODE_D_SYNC),
+            'mode_d_sync_cave_len': len(tx_mode_d_sync_cave),
+            'mode_d_sync_cave_disasm': disasm_bytes(tx_mode_d_sync_cave[:tx_mode_d_sync_code_end], TX_CAVE_MODE_D_SYNC),
+            'mode_d_cnf_hook_addr': hex(tx_mode_d_cnf_hook),
+            'mode_d_cnf_orig_hex': tx_mode_d_cnf_orig.hex(),
+            'mode_d_cnf_new_hex': tx_mode_d_cnf_new.hex(),
+            'mode_d_cnf_new_disasm': disasm_bytes(tx_mode_d_cnf_new, tx_mode_d_cnf_hook),
+            'mode_d_cnf_cave_addr': hex(TX_CAVE_MODE_D_CNF),
+            'mode_d_cnf_cave_len': len(tx_mode_d_cnf_cave),
+            'mode_d_cnf_cave_disasm': disasm_bytes(tx_mode_d_cnf_cave[:tx_mode_d_cnf_code_end], TX_CAVE_MODE_D_CNF),
             'cave_addr': hex(TX_CAVE_ADDR),
             'cave_len': len(tx_cave_code),
             'cave_disasm': disasm_bytes(tx_cave_code, TX_CAVE_ADDR),

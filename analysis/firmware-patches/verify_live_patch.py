@@ -32,11 +32,16 @@ from stealth_recovery import HidWriter, now
 
 # Exact 4-byte aligned flash words verified from stock vs patched CM4 binaries (6.163.1646.0)
 TX_PATCH_WORDS = {
-    'mode_c':  (0x0811A2FC, 0xD1922B00, 0xE7922B00),
-    'hook_lo': (0x0811A808, 0xF7FF2104, 0xF0DB2104),
-    'hook_hi': (0x0811A80C, 0xF995F967, 0xF995F879),
-    'cave_0':  (0x081F5900, 0xFFFFFFFF, 0xF995B590),
-    'cave_1':  (0x081F5904, 0xFFFFFFFF, 0x1C5B3008),
+    'mode_d_sync_lo': (0x081108CC, 0xF7FF4630, 0xF0E54630),
+    'mode_d_sync_hi': (0x081108D0, 0xF89DFE0B, 0xF89DF837),
+    'mode_d_cnf':     (0x081126D0, 0xFF0AF7FD, 0xF946F0E3),
+    'mode_c':         (0x0811A2FC, 0xD1922B00, 0xE7922B00),
+    'hook_lo':        (0x0811A808, 0xF7FF2104, 0xF0DB2104),
+    'hook_hi':        (0x0811A80C, 0xF995F967, 0xF995F879),
+    'cave_0':         (0x081F5900, 0xFFFFFFFF, 0xF995B590),
+    'cave_1':         (0x081F5904, 0xFFFFFFFF, 0x1C5B3008),
+    'mode_d_cave_s':  (0x081F5940, 0xFFFFFFFF, 0x4906B50F),
+    'mode_d_cave_c':  (0x081F5960, 0xFFFFFFFF, 0xB083B5F0),
 }
 
 RX_PATCH_WORDS = {

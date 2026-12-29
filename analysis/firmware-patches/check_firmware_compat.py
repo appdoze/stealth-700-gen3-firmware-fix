@@ -59,8 +59,14 @@ VERIFIED_PACKAGES = {
     'fd37d2a77c0e5888d6413d93b0a7be9b94aa08becbc57c315f6f22ac9004a612': {
         'role': 'tx',
         'version': '6.163.1646.0',
+        'status': 'already_patched_tx_v6_163_1646_mode_b_c_only',
+        'profile': 'tx-patched (legacy Mode B + Mode C)',
+    },
+    '588b3452aee47a1cb7d56dab82d960d756031e07d6a99e11897606e410b18ea8': {
+        'role': 'tx',
+        'version': '6.163.1646.0',
         'status': 'already_patched_tx_v6_163_1646',
-        'profile': 'tx-patched (built output: Mode B + Mode C)',
+        'profile': 'tx-patched (built output: Mode B + Mode C + Mode D)',
     },
     '8570fdde8451db5c1bb51942199843af4610678d7e3da2d45bae7d0006e0e108': {
         'role': 'rx_master',
